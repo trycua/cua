@@ -7,6 +7,7 @@
 pub(crate) mod agent_display;
 pub(crate) mod calc_cell;
 pub(crate) mod click;
+pub(crate) mod clicked_field;
 pub(crate) mod cover;
 pub(crate) mod cursor;
 pub(crate) mod drag;
@@ -69,6 +70,8 @@ pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 1366;
 #[derive(Clone)]
 pub(crate) struct State {
     pub snapshots: Arc<Snapshots>,
+    /// What each session clicked last, for the typing that follows.
+    pub(crate) clicked: Arc<clicked_field::ClickedFields>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub(crate) captures: Arc<CaptureService>,
     /// Global, disk-persisted config — the base layer and the only one the
@@ -120,6 +123,7 @@ impl State {
         };
         Self {
             snapshots: Arc::new(Snapshots::new()),
+            clicked: Arc::default(),
             cursor_registry: Arc::new(CursorRegistry::new()),
             captures: capture_service,
             // Load persisted config from ~/.cua-driver/config.json so that

@@ -6,6 +6,7 @@
 //! so it gets keys at once, except kitty, which commits an `AXValue` write.
 
 use super::{
+    clicked_field::ClickedField,
     cursor::{position_desktop_keyboard_cursor, position_element_cursor, position_keyboard_cursor},
     event_transport,
     foreground::{Front, Guard},
@@ -56,6 +57,7 @@ use cua_driver_core::{
 };
 use std::{
     borrow::Cow,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -74,6 +76,8 @@ pub(crate) struct TextAim {
     under_lock: bool,
     /// A Chromium address bar takes an AX insert as display text only, and no background keys.
     browser_field: bool,
+    /// What the text is meant for when no element is named: the x,y, or else the last click.
+    clicked: Option<Arc<ClickedField>>,
     /// The exact window as its app's key window.
     scope: Option<WindowKeyScope>,
 }
@@ -88,10 +92,28 @@ impl Native {
         if input.desktop {
             return self.text_screen(input).await;
         }
+        let (_, window, element) = self.target(&input)?;
+        let (session, pid) = (input.call.session().map(str::to_owned), input.pid as i32);
+        let addressed = input.point.is_some() || element.is_some();
+        // Return and Tab can move the focus on.
+        let leaves = input.action.text.contains(['\n', '\t']);
+        let sent = self.send_window_text(input).await?;
+        let (clicked, session) = (&self.state.clicked, session.as_deref());
+        if leaves {
+            clicked.clicked(session, pid, window, None);
+        } else if addressed {
+            clicked.addressed(session, pid, window, element.as_ref());
+        }
+        Ok(sent)
+    }
+
+    async fn send_window_text(&self, input: Input<Self, Text>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::text_aim, Self::text_show).await?;
         // Renderers may need a click to establish keyboard focus.
         if let Some(click) = act.input.focus_click(act.aim.window.map(u64::from)) {
-            focus_by_pixel(self, click, act.input.call.delivery.is_foreground(), None).await?;
+            let foreground = act.input.call.delivery.is_foreground();
+            let (_, meant) = focus_by_pixel(self, click, foreground, None).await?;
+            act.aim.clicked = Some(meant);
         }
         if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
             return Ok(sent);
@@ -136,8 +158,13 @@ impl Native {
             no_keys: None,
             under_lock: false,
             browser_field: false,
+            clicked: None,
             scope: None,
         };
+        if aim.element.is_none() && input.point.is_none() {
+            let session = input.call.session();
+            aim.clicked = self.state.clicked.get(session, pid, window);
+        }
         let element = aim.element_ptr();
         if let Some(wid) = window.filter(|_| !foreground) {
             let locked = input.action.locked;
@@ -161,9 +188,10 @@ impl Native {
         if foreground || input.point.is_some() {
             return Ok(aim);
         }
-        let native_surface = || {
-            classify_target_web_area(pid, element, window) == WebAreaClassification::NonWebContent
-        };
+        let clicked = aim.clicked.as_ref().and_then(|clicked| clicked.field());
+        let meant = element.or(clicked.map(RetainedElement::as_ptr));
+        let native_surface =
+            || classify_target_web_area(pid, meant, window) == WebAreaClassification::NonWebContent;
         let electron = window.is_some() && element.is_some() && crate::browser::is_electron(pid);
         if electron && !native_surface() {
             return Err(Refusal::new(
@@ -247,6 +275,7 @@ impl Native {
                     Some(wid) => key_scope_or_refusal(pid, wid)?,
                     None => None,
                 };
+                insert.settle_clicked()?;
                 let before = insert.read_value();
                 let target = ax_insert_target(&insert, explicit_target, scope.is_some())?;
                 let typed = match target {
@@ -345,6 +374,7 @@ impl TextAim {
             element: self.element_ptr(),
             window_id: self.window,
             terminal: self.terminal,
+            clicked: self.clicked.clone(),
         }
     }
 
@@ -373,7 +403,10 @@ impl TextAim {
             .target(input.pid, input.window_id));
         }
         // On web content AXValue can show a value the page never saw.
-        let web_echo = typed.verified && target_in_web_area(pid, self.element_ptr(), self.window);
+        let insert = self.insert(input);
+        let web_echo = typed.verified && insert.in_web_area();
+        // What another field shows does not prove that the clicked one got the text.
+        let elsewhere = typed.verified && insert.is_elsewhere();
         let mut sent = match typed.via {
             Via::Ax(attribute) => {
                 DeliveryOutcome::sent(ActionTransport::MacosAxValue, mode).by(attribute)
@@ -382,7 +415,7 @@ impl TextAim {
         };
         sent.element = typed.element;
         sent.notes = typed.notes;
-        if typed.verified && !web_echo {
+        if typed.verified && !web_echo && !elsewhere {
             let shown = "the field shows the text";
             sent = sent.verified(EvidenceKind::AccessibilityReadback, shown);
         } else {
@@ -392,6 +425,8 @@ impl TextAim {
                 Unconfirmed::UnderLock
             } else if self.terminal {
                 Unconfirmed::Terminal
+            } else if elsewhere {
+                Unconfirmed::Elsewhere
             } else if web_echo {
                 Unconfirmed::WebEcho {
                     electron: crate::browser::is_electron(pid),
@@ -457,7 +492,10 @@ fn type_in_front(
     insert.focus()?;
     if aim.forwards_keys {
         let (prompt, delay) = (input.call.prompt, insert.delay_ms);
-        front.send(|| keyboard::type_text_physical_global(prompt, text, delay))?;
+        front.send(|| {
+            insert.focus()?;
+            keyboard::type_text_physical_global(prompt, text, delay)
+        })?;
         return Ok(Typed::new(Via::KeysInFront, (false, None)));
     }
     let before = insert.read_value();
@@ -537,6 +575,9 @@ enum Unconfirmed {
     Terminal,
     /// Web content echoes `AXValue` whether or not the renderer took the input.
     WebEcho { electron: bool, pixel_focused: bool },
+    /// The focus is not known to be at the clicked field or point, so another field may have got
+    /// the text.
+    Elsewhere,
     /// Foreground keys that did not read back.
     Foreground,
     /// A background insert that did not read back.
@@ -551,12 +592,16 @@ pub(super) const PAGE_MAY_NOT_KNOW: &str =
     "The page shows the text, but its scripts may not have been told; read the page before \
      submitting.";
 
+const FOCUS_UNPROVEN: &str = "The app does not show the focus where the text was meant to go, so \
+     another field may have it; read the window before typing again.";
+
 impl Unconfirmed {
     fn told(self, sent: DeliveryOutcome) -> DeliveryOutcome {
         let sent = match self {
             Self::UnderLock => sent.note(notes::SCREEN_LOCKED),
             Self::Terminal => sent.note(notes::TERMINAL),
             Self::WebEcho { .. } => sent.note(PAGE_MAY_NOT_KNOW),
+            Self::Elsewhere => sent.note(FOCUS_UNPROVEN),
             Self::Rewritten | Self::Foreground | Self::Background => sent,
         };
         match self.next() {
@@ -589,6 +634,7 @@ impl Unconfirmed {
             Self::Rewritten
             | Self::UnderLock
             | Self::Terminal
+            | Self::Elsewhere
             | Self::Foreground
             | Self::WebEcho { .. } => None,
         }
@@ -692,7 +738,8 @@ fn known_not_secure(role: Option<Option<String>>, subrole: Option<Option<String>
 }
 
 /// Maximum `AXParent` hops scanned when checking for an `AXWebArea` ancestor.
-const MAX_WEB_AREA_DEPTH: usize = 40;
+/// Pages nest far deeper than native windows, whose walk ends at the window.
+pub(super) const MAX_WEB_AREA_DEPTH: usize = 512;
 
 /// Whether the addressed or focused element sits in web content, where an AX read-back echoes the
 /// write and proves nothing. A browser's own chrome has no `AXWebArea` ancestor.
@@ -914,7 +961,7 @@ fn type_keys_verified(
         // Chromium date and time segments ignore Unicode batches even in front. Their value is a
         // number, so a field that reads as text needs no check.
         let segment = || {
-            addressed_or_focused(pid, window_id, insert.element).is_some_and(|element| {
+            insert.target().is_some_and(|element| {
                 unsafe { copy_string_attr(*element, "AXRole") }.as_deref() == Some("AXIncrementor")
                     && is_date_or_time_segment(*element)
             })
@@ -935,7 +982,7 @@ fn type_keys_verified(
     let kept = before
         .filter(|value| !terminal && (may_be_rewritten(text) || value.contains(text)))
         .and_then(|value| {
-            let element = addressed_or_focused(pid, window_id, insert.element)?;
+            let element = insert.target()?;
             kept_value(value, unsafe { selected_range(*element) }?, text)
         });
     // A long tail can still be queued after the posts, so poll until the whole text shows.
@@ -984,7 +1031,7 @@ fn type_keys_verified(
 }
 
 /// One text insert: what to type and where.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Insert {
     pid: i32,
     chars: usize,
@@ -994,19 +1041,45 @@ struct Insert {
     window_id: Option<u32>,
     /// `pid` is a terminal emulator, which drops AX inserts.
     terminal: bool,
+    /// What the text is meant for, when no element is addressed.
+    clicked: Option<Arc<ClickedField>>,
 }
 
 impl Insert {
+    /// The element that gets the text, or `None` while the focus is not where the last click
+    /// meant it to be.
+    fn target(&self) -> Option<Ax> {
+        match &self.clicked {
+            Some(clicked) => clicked.receiver(self.pid, self.window_id),
+            None => addressed_or_focused(self.pid, self.window_id, self.element),
+        }
+    }
+
+    /// Prove that text that names no element goes where it was meant to.
+    fn settle_clicked(&self) -> Result<(), Refusal> {
+        let Some(clicked) = &self.clicked else {
+            return Ok(());
+        };
+        clicked.settle(self.pid, self.window_id).map(drop)
+    }
+
+    /// Whether the focus is not known to be where the text was meant to go.
+    fn is_elsewhere(&self) -> bool {
+        self.clicked
+            .as_ref()
+            .is_some_and(|clicked| !clicked.is_met_by(clicked.focus(self.pid, self.window_id)))
+    }
+
     /// The target field's `AXValue`; without an element the focused one's, when it is the window's.
     fn read_value(&self) -> Option<String> {
-        let element = addressed_or_focused(self.pid, self.window_id, self.element)?;
+        let element = self.target()?;
         unsafe { copy_string_attr(*element, "AXValue") }
     }
 
     /// Whether a result may quote `shown`, read from the target field. The focus can have moved
     /// since, so the field that is checked must still show it.
     fn may_quote(&self, shown: &str) -> bool {
-        let Some(element) = addressed_or_focused(self.pid, self.window_id, self.element) else {
+        let Some(element) = self.target() else {
             return false;
         };
         let read = |name| unsafe { read_string(*element, name) };
@@ -1017,12 +1090,15 @@ impl Insert {
     }
 
     fn in_web_area(&self) -> bool {
-        target_in_web_area(self.pid, self.element, self.window_id)
+        let clicked = self.clicked.as_ref().and_then(|_| self.target());
+        let element = clicked.as_ref().map(|element| **element as usize);
+        target_in_web_area(self.pid, element.or(self.element), self.window_id)
     }
 
     /// Focus the element and confirm it: keys go to whatever has the focus. The write is repeated
     /// for up to 200 ms, since AppKit can put the remembered first responder over it.
     fn focus(&self) -> anyhow::Result<()> {
+        self.settle_clicked()?;
         ax_actions::with_confirmed_key_focus(
             self.pid,
             self.element,
@@ -1044,7 +1120,7 @@ fn ax_insert_target(
     key_window_confirmed: bool,
 ) -> Result<Option<Ax>, Refusal> {
     let &Insert { pid, window_id, .. } = insert;
-    let target = addressed_or_focused(pid, window_id, insert.element);
+    let target = insert.target();
     if let Some(wid) = window_id.filter(|_| !explicit_target) {
         let unfocused = |focused| no_text_input((pid, wid), focused);
         // A sheet the Open and Save Panel Service draws has its field in that
@@ -1545,6 +1621,7 @@ mod tests {
             element: None,
             window_id: Some(7),
             terminal: false,
+            clicked: None,
         };
         let refused = ax_insert_target(&insert, false, false).unwrap_err();
         let fault = refused.fault().unwrap();
@@ -1702,6 +1779,7 @@ mod tests {
             ),
             (Unconfirmed::Foreground, None),
             (Unconfirmed::Terminal, None),
+            (Unconfirmed::Elsewhere, None),
             // Typing it again would only double the text.
             (Unconfirmed::Rewritten, None),
         ] {

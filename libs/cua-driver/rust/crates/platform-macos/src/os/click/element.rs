@@ -15,7 +15,7 @@ use crate::{
     apps,
     ax::{
         bindings::{
-            ancestry, copy_bool_attr, copy_children, copy_element_attr, copy_string_attr,
+            ancestry, copy_children, copy_element_attr, copy_string_attr,
             element_at_screen_position, finite_screen_center, is_self_or_ancestor, AXError,
             AXUIElementRef, Ax,
         },
@@ -29,11 +29,14 @@ use crate::{
     input::mouse::{click_desktop, click_pid, Aim, PidClick},
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
+        clicked_field::{takes_text, ClickedField},
         event_transport,
         foreground::Guard,
         gate::{self, Asked},
         helper_surface::{Drawer, Hit},
-        menu, px_frame,
+        menu,
+        pixel_focus::element_ptr_holds_keyboard_focus_sync,
+        px_frame,
         refuse::input_failed,
         text,
     },
@@ -51,7 +54,10 @@ use cua_driver_core::{
     security_prompt::PromptInput,
 };
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// The element no longer is the one the snapshot saw.
 pub(super) fn identity_changed() -> Refusal {
@@ -271,6 +277,8 @@ pub(super) struct AdmittedClick {
     /// The window as the gate read it, and the epoch of that read. Kept only
     /// when the gate read once.
     window: Option<(WindowDescription, u64)>,
+    /// What the click says about the typing that follows, read right before it.
+    field: OnceLock<Option<Arc<ClickedField>>>,
 }
 
 /// Refuse a disabled element. The activation settles first when the click just
@@ -431,6 +439,7 @@ impl ElementClick {
             drawer,
             windows,
             window,
+            field: OnceLock::new(),
         })))
     }
 
@@ -513,6 +522,34 @@ impl AdmittedClick {
         self.target.frame.and_then(finite_screen_center)
     }
 
+    /// What was clicked, when that tells where the next text belongs: a field, or another part of
+    /// a page. A press on a native button leaves the text where it was.
+    pub(super) fn field(&self) -> Option<Arc<ClickedField>> {
+        self.field.get().cloned().flatten()
+    }
+
+    /// Read the focus while it still is where the click found it. Blocks.
+    fn note_field(&self) {
+        self.field.get_or_init(|| {
+            let click = &self.click;
+            let press = self.by_pointer
+                || ax_actions::map_action(&click.action).is_ok_and(|action| action == "AXPress");
+            if click.button != "left" || !press || self.drawer.is_some() {
+                return None;
+            }
+            let (pid, element) = (click.pid, click.element.as_ptr());
+            let role = self.target.identity.role.as_str();
+            let entry = is_text_entry_role(role);
+            if !entry && !text::is_browser_pid(pid) && !crate::browser::is_electron(pid) {
+                return None;
+            }
+            let web = text::target_in_web_area(pid, Some(element), Some(click.wid));
+            let takes_text = takes_text(role, web);
+            (takes_text || web)
+                .then(|| ClickedField::before_click(pid, &click.element, takes_text, web).into())
+        });
+    }
+
     /// [`Drawer::refuse_mouse`] for the element.
     pub(super) fn refuse_mouse(&self) -> Result<(), Refusal> {
         self.drawer.as_ref().map_or(Ok(()), |drawer| {
@@ -548,6 +585,7 @@ impl AdmittedClick {
     /// changed. Blocks.
     pub(super) fn press(&self) -> Result<DeliveryOutcome, Refusal> {
         let click = &self.click;
+        self.note_field();
         let prior = KEY_FOCUS.prior();
         let mut windows = self.windows.clone();
         let snapshot = WindowChangeDetector::snapshot_with_windows(prior, &mut windows);
@@ -570,7 +608,7 @@ impl AdmittedClick {
         let changes = snapshot.detect();
         apps::invalidate_frontmost_pid_cache();
         let clicked = pressed.map_err(|error| click.failed(error))?;
-        clicked.await_web_focus(click, acted_at);
+        let clicked = clicked.await_web_focus(click, acted_at);
         Ok(changes.after(self.on_element(clicked.finish())))
     }
 
@@ -578,6 +616,7 @@ impl AdmittedClick {
     pub(super) fn click_behind(&self) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (click, center) = (&self.click, self.pointer_center()?);
+        self.note_field();
         let bounds = self.window.as_ref().map(|(window, _)| &window.bounds);
         let sent = click
             .prove()
@@ -589,6 +628,7 @@ impl AdmittedClick {
     /// The action, or the pointer click, of a window in front.
     pub(super) fn click_in_front(&self, front: &Guard) -> Result<DeliveryOutcome, Refusal> {
         let click = &self.click;
+        self.note_field();
         if !self.by_pointer {
             ensure_enabled(click.pid, click.element.as_ptr(), &click.action, true)
                 .map_err(|error| click.failed(error))?;
@@ -598,7 +638,7 @@ impl AdmittedClick {
                 perform_ax_click(click, target, None, None)
             });
             let clicked = clicked.map_err(|error| click.failed(error))?;
-            clicked.await_web_focus(click, Instant::now());
+            let clicked = clicked.await_web_focus(click, Instant::now());
             return Ok(self.on_element(clicked.finish()));
         }
         let center = self.pointer_center()?;
@@ -650,12 +690,15 @@ impl From<DeliveryOutcome> for Clicked {
 impl Clicked {
     /// For a text input of a page, wait until the page moved its focus there, for what is left of
     /// `CUA_DRIVER_WEBKIT_SETTLE_MS` since `acted_at`.
-    fn await_web_focus(&self, click: &ElementClick, acted_at: Instant) {
+    fn await_web_focus(mut self, click: &ElementClick, acted_at: Instant) -> Self {
         let total = cua_driver_core::pacing::webkit_settle_cap();
         if self.needs_webkit_delay && !total.is_zero() {
             let left = total.saturating_sub(acted_at.elapsed());
-            wait_for_web_focus(click.pid, &click.element, left);
+            if !wait_for_web_focus(click.pid, &click.element, left) {
+                self.sent = self.sent.note(FOCUS_ELSEWHERE);
+            }
         }
+        self
     }
 
     pub(super) fn finish(self) -> DeliveryOutcome {
@@ -708,6 +751,8 @@ pub(super) fn prime_key_window_for_background_press(
     Ok(crate::input::skylight::activate_without_raise_settled(pid, click.wid, settle).is_some())
 }
 
+const FOCUS_ELSEWHERE: &str = "The focus is on another element now.";
+
 /// Quiet time after a press before a web field is asked for focus: WebKit drops the write
 /// meanwhile.
 pub(super) const FOCUS_REQUEST_GRACE: Duration = Duration::from_millis(40);
@@ -735,29 +780,30 @@ pub(super) fn focus_request_due(
     }
 }
 
-/// Wait until `element` reports `AXFocused` on two reads. WebKit does not move the DOM focus for a
-/// press on a `<textarea>`, and the text typed next would go to the field focused before, so the
-/// driver asks for it with a write. A page that never reports focus costs `cap`.
-pub(super) fn wait_for_web_focus(pid: i32, element: &RetainedElement, cap: Duration) {
+/// Wait until `element` has the focus on two reads. WebKit does not move the DOM focus for a press
+/// on a `<textarea>`, and Chromium moves it inside the page while the address bar keeps the
+/// keyboard. The text typed next would go to the field focused before, so the driver asks for the
+/// focus with a write. A page that never reports focus costs `cap`.
+pub(super) fn wait_for_web_focus(pid: i32, element: &RetainedElement, cap: Duration) -> bool {
     let cap = cap.max(FOCUS_REQUEST_FLOOR);
-    let el = element.as_ptr() as AXUIElementRef;
+    let el = element.as_ptr();
     let start = Instant::now();
     let mut attempts = 0u32;
     let mut last_attempt = None;
     ax_actions::watch_window(pid, 0);
     let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
     ax_actions::wait_for_focus(cap, Duration::from_millis(8), Some(&wait), || {
-        if unsafe { copy_bool_attr(el, "AXFocused") } == Some(true) {
+        if unsafe { element_ptr_holds_keyboard_focus_sync(pid, None, el, false, false) } {
             return true;
         }
         let elapsed = start.elapsed();
         if focus_request_due(elapsed, attempts, last_attempt) {
             attempts += 1;
             last_attempt = Some(elapsed);
-            let _ = crate::input::ax_actions::focus_element(el as usize);
+            let _ = crate::input::ax_actions::focus_element(el);
         }
         false
-    });
+    })
 }
 
 /// Whether a press must wait for the page to move its focus: only a text input of web content has a
@@ -767,13 +813,12 @@ pub(super) fn needs_web_focus_settle(
     role: &str,
     in_web_area: impl FnOnce() -> bool,
 ) -> bool {
-    ax_action == "AXPress" && matches!(role, "AXTextField" | "AXTextArea") && in_web_area()
+    ax_action == "AXPress" && takes_text(role, true) && in_web_area()
 }
 
 /// Whether `element` or an ancestor inside its window is a web area.
 pub(super) unsafe fn in_web_area(element: AXUIElementRef) -> bool {
-    const MAX_DEPTH: usize = 40;
-    ancestry(element, MAX_DEPTH + 1)
+    ancestry(element, text::MAX_WEB_AREA_DEPTH)
         .map(|node| copy_string_attr(*node, "AXRole").unwrap_or_default())
         .take_while(|role| role != "AXWindow")
         .any(|role| role == "AXWebArea")
@@ -827,7 +872,7 @@ pub(super) fn focus_text_entry(
             "the field has the keyboard focus",
         )
     } else {
-        sent.note("The focus is on another element now.")
+        sent.note(FOCUS_ELSEWHERE)
     }
     .into())
 }

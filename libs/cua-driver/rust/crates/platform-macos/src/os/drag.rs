@@ -98,12 +98,19 @@ impl Native {
             return self.drag_screen(input).await;
         }
         let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
-        act.deliver(self, Self::drag_front, Self::bg_drag, Self::fg_drag)
-            .await
+        let (session, pid) = (act.input.call.session().map(str::to_owned), act.input.pid);
+        let window = act.input.window_id.and_then(|id| u32::try_from(id).ok());
+        let sent = act
+            .deliver(self, Self::drag_front, Self::bg_drag, Self::fg_drag)
+            .await?;
+        let clicked = &self.state.clicked;
+        clicked.clicked(session.as_deref(), pid as i32, window, None);
+        Ok(sent)
     }
 
     async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        self.state.clicked.screen_used(input.call.session());
         let button = button(&input.action)?;
         let points = input.action.path.waypoints().to_vec();
         let to = *points.last().expect("drag has at least two waypoints");

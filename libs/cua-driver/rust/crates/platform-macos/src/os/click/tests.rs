@@ -54,7 +54,9 @@ fn a_focus_request_waits_out_the_press_and_is_retried_a_few_times() {
 
 #[test]
 fn only_a_press_on_a_text_input_of_a_page_waits_for_dom_focus() {
-    assert!(needs_web_focus_settle("AXPress", "AXTextArea", || true));
+    for role in ["AXTextArea", "AXTextField", "AXComboBox", "AXIncrementor"] {
+        assert!(needs_web_focus_settle("AXPress", role, || true), "{role}");
+    }
     assert!(!needs_web_focus_settle("AXPress", "AXTextField", || false));
     for (action, role) in [("AXShowMenu", "AXTextField"), ("AXPress", "AXButton")] {
         assert!(!needs_web_focus_settle(action, role, || panic!(

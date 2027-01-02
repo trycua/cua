@@ -1162,8 +1162,11 @@ fn open_menu_warning(top: &str) -> String {
 
 impl Native {
     pub(super) async fn send_menu(&self, menu: Menu) -> Sent {
+        let (pid, window) = native_target(&menu)?;
         let attempt = self.control_menu(&menu).await?;
-        act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await
+        let sent = act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await?;
+        self.state.clicked.window_changed(pid, window);
+        Ok(sent)
     }
 
     /// Without activating the app, unless it is in front anyway.

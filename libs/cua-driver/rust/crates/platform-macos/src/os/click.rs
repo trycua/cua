@@ -12,6 +12,7 @@ mod press;
 mod tests;
 
 use super::{
+    clicked_field::ClickedField,
     cover,
     cursor::resolve_cursor_key,
     event_transport,
@@ -161,22 +162,48 @@ impl Native {
         if input.desktop {
             return self.click_screen(input).await;
         }
+        let session = input.call.session().map(str::to_owned);
+        let pid = input.pid as i32;
         let mut act = Aimed::prepare(self, input, Self::click_aim, Self::click_show).await?;
-        if let Attempt::Done(sent) = self.control_press(&mut act).await? {
-            return Ok(sent);
-        }
-        act.deliver(self, Self::click_front, Self::bg_pointer, Self::fg_pointer)
-            .await
+        let window = act.aim.window();
+        let (element, screen) = match &act.aim.to {
+            ClickTarget::Element(click) => (Some(Arc::clone(click)), None),
+            ClickTarget::Pixel(click, _) => (None, Some(click.aim.screen)),
+        };
+        let at_point = match screen.filter(|_| act.input.action.button == "left") {
+            Some(screen) => {
+                let read = move || ClickedField::before_click_at(pid, window, screen);
+                spawn_blocking(read).await.ok().flatten()
+            }
+            None => None,
+        };
+        let sent = match self.control_press(&mut act).await? {
+            Attempt::Done(sent) => sent,
+            Attempt::Fallback => {
+                act.deliver(self, Self::click_front, Self::bg_pointer, Self::fg_pointer)
+                    .await?
+            }
+        };
+        let field = match element {
+            Some(click) => click.field(),
+            None => at_point.map(Arc::new),
+        };
+        let clicked = &self.state.clicked;
+        clicked.clicked(session.as_deref(), pid, window, field);
+        Ok(sent)
     }
 
     async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let _cache_guard = InvalidateWindowCacheGuard::new();
+        self.state.clicked.screen_used(input.call.session());
         self.desktop_click(input).await
     }
 
     pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
         let pid = input.pid as i32;
         let aimed = self.click_aim(&input).await?;
+        let (session, window) = (input.call.session(), aimed.window());
+        self.state.clicked.clicked(session, pid, window, None);
         // A button that is down must come up wherever the pointer is.
         if input.action.hold != Some(Hold::Up) {
             aimed.to.refuse_mouse()?;

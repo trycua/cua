@@ -74,6 +74,10 @@ impl Native {
             return self.value_screen(input).await;
         }
         let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
+        let (_, window, element) = self.target(&act.input)?;
+        let (session, pid) = (act.input.call.session(), act.input.pid as i32);
+        let clicked = &self.state.clicked;
+        clicked.addressed(session, pid, window, element.as_ref());
         let written = self.control_set_value(&mut act).await?;
         let (act, sent) = act
             .confirm(self, written, Self::control_read_value, Self::watch_value)

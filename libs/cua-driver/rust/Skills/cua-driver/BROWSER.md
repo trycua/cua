@@ -48,19 +48,25 @@ Every command works in the page without raising its window or moving the pointer
 - `@(x,y)` is a control's center in viewport pixels, for `click --point`. Scroll a control into view first.
 - In a control's path, `>>>` enters an open shadow root and `>>` enters a frame of the same site.
 
-Over MCP, the same work is a list of 1 to 20 `steps`, which stops at the first error. Each step is `eval`, `cdp` (with optional `params`) or `tab`:
+Over MCP, the same work is a list of 1 to 20 `steps`, which stops at the first error:
 
 ```json
-{"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}},{"eval":"return document.querySelector('h1')?.innerText"}]}
+{"steps":[{"navigate":"https://example.org/login"},{"type":{"selector":"#name","text":"Ada","replace":true}},{"click":{"selector":"button[type=submit]"}}]}
 ```
 
-`eval` runs in the page's own V8 context and accepts top-level `await` and `return`. A click made by page script isn't trusted input, and some controls ignore it. `browser click` and `browser type` send trusted input, like this:
+| Step | Example |
+| --- | --- |
+| `navigate` | `{"navigate":"https://example.org/"}` |
+| `click` | `{"click":{"selector":"#send"}}` or `{"click":{"x":140,"y":90}}` |
+| `type` | `{"type":{"text":"Ada","selector":"#name","replace":true}}` |
+| `scroll` | `{"scroll":{"direction":"down","amount":600}}` |
+| `eval` | `{"eval":"return document.title"}` |
+| `tab` | `{"tab":"t2"}` |
+| `cdp` | `{"cdp":"Page.reload"}`, with optional `params` |
 
-```json
-{"steps":[{"cdp":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":140,"y":90,"button":"left","clickCount":1}},{"cdp":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":140,"y":90,"button":"left","clickCount":1}}]}
-```
+`eval` runs in the page's own V8 context and accepts top-level `await` and `return`. Prefer `click` and `type` to page script: they send trusted input, and some controls ignore anything else. `cdp` sends one Chrome DevTools Protocol command, for what the other steps don't cover.
 
-A page's own alert or confirm box blocks it. Answer it with `Page.handleJavaScriptDialog` and `accept` true or false, when the user's task covers that answer. Leave consent and security prompts to the user.
+A page's own alert or confirm box blocks it. Answer it with the `cdp` step `Page.handleJavaScriptDialog` and `accept` true or false, when the user's task covers that answer. Leave consent and security prompts to the user.
 
 ## If it refuses
 

@@ -325,11 +325,11 @@ pub(crate) fn tool() -> Value {
         "description":"Pass pid or app (with optional window_id) to select a visible browser and focus it if allowed, or pass profile:\"isolated\" (or \"isolated:<name>\") to launch and reuse a fresh driver-owned browser. apps shows browser.cdp, browser.endpoint and can_launch_isolated. Attaching to the user's own browser needs profile:\"existing\" the first time, and remote debugging already enabled. For unavailable browsers use profile:\"isolated\" or computer. {} stays in the attached browser and shows tabs, CSS controls @(x,y), text and changes. query searches the full page (a|b). image:true adds a screenshot. steps (1-20) run in order until error: navigate (http/https URL or about:blank), click ({selector} or {x,y}), type ({text, selector?, replace?}), scroll ({direction, amount?, x?, y?}), eval JS in page V8 (awaited), cdp e.g. Page.reload or trusted Input.*, tab by id.",
         "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
-            "pid":{"type":"integer","minimum":1,"maximum":u32::MAX},
+            "pid":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Browser process from apps."},
             "app":{"type":"string","minLength":1,"description":"Exact app name from apps, case insensitive."},
             "window_id":{"type":"integer","minimum":1,"description":"Explicit window ID from apps, combined with pid or app."},
             "profile":{"type":"string","minLength":1,"maxLength":MAX_PROFILE_LEN,"pattern":"^(existing|isolated|isolated:[A-Za-z0-9_-]{1,64})$","description":"Browser profile: \"existing\" attaches to an already-running browser with the user's own accounts; \"isolated\" launches a fresh throwaway browser; \"isolated:<name>\" (1-64 ASCII letters, digits, '-' or '_') reuses a named driver-owned profile."},
-            "steps":{"type":"array","minItems":1,"maxItems":MAX_STEPS,"items":{"oneOf":[
+            "steps":{"type":"array","minItems":1,"maxItems":MAX_STEPS,"description":"Stops on error.","items":{"oneOf":[
                 step("cdp", json!({"cdp":{"type":"string","minLength":3},"params":{"type":"object"}})),
                 step("eval", json!({"eval":{"type":"string","minLength":1,"maxLength":MAX_CODE}})),
                 step("tab", json!({"tab":tab})),
@@ -341,12 +341,12 @@ pub(crate) fn tool() -> Value {
                 step("type", json!({"type":{"type":"object","properties":{"text":{"type":"string","maxLength":MAX_CODE},"selector":selector,"replace":{"type":"boolean"}},"required":["text"],"additionalProperties":false}})),
                 step("scroll", json!({"scroll":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down","left","right"]},"amount":{"type":"number","exclusiveMinimum":0,"maximum":MAX_SCROLL_AMOUNT},"x":coord,"y":coord},"required":["direction"],"additionalProperties":false}}))
             ]}},
-            "tab":tab,
-            "query":{"type":"string","minLength":1,"maxLength":MAX_VIEW_QUERY_CHARS},
-            "image":{"type":"boolean"},
-            "format":{"type":"string","enum":["png","jpeg"]},
+            "tab":{"type":"string","minLength":1,"description":"Tab ID to work in."},
+            "query":{"type":"string","minLength":1,"maxLength":MAX_VIEW_QUERY_CHARS,"description":"Full-page search, a|b for either."},
+            "image":{"type":"boolean","description":"Add a screenshot."},
+            "format":{"type":"string","enum":["png","jpeg"],"description":"Image format."},
             "quality":{"type":"integer","minimum":1,"maximum":95,"description":"JPEG only."},
-            "max_width":{"type":"integer","minimum":1,"maximum":MAX_WIDTH}
+            "max_width":{"type":"integer","minimum":1,"maximum":MAX_WIDTH,"description":"Pixel cap."}
         }}
     })
 }

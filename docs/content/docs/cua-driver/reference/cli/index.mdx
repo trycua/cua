@@ -17,16 +17,50 @@ Run `cua-driver <command> --help` for the build you have.
 
 ## Commands
 
+### Use apps and browsers
+
+See and control apps, a whole display and web pages from the shell, and manage the sessions these commands share. [Reference](/cua-driver/reference/cli/tools).
+
+| Command | Description |
+| --- | --- |
+| <span id="cua-driver-apps"></span>[`cua-driver apps`](/cua-driver/reference/cli/tools#cua-driver-apps) | List apps, windows and displays, and choose what `computer` acts on. |
+| <span id="cua-driver-apps-select"></span>[`cua-driver apps select`](/cua-driver/reference/cli/tools#cua-driver-apps-select) | Select the app, or the whole display, that `computer` works on. |
+| <span id="cua-driver-apps-launch"></span>[`cua-driver apps launch`](/cua-driver/reference/cli/tools#cua-driver-apps-launch) | Start an app and select it. |
+| <span id="cua-driver-apps-open"></span>[`cua-driver apps open`](/cua-driver/reference/cli/tools#cua-driver-apps-open) | Open URLs in the default browser. |
+| <span id="cua-driver-computer"></span>[`cua-driver computer`](/cua-driver/reference/cli/tools#cua-driver-computer) | See and control the selected app, or the whole display. |
+| <span id="cua-driver-computer-click"></span>[`cua-driver computer click`](/cua-driver/reference/cli/tools#cua-driver-computer-click) | Click a control. |
+| <span id="cua-driver-computer-double-click"></span>[`cua-driver computer double-click`](/cua-driver/reference/cli/tools#cua-driver-computer-double-click) | Double-click a control. |
+| <span id="cua-driver-computer-right-click"></span>[`cua-driver computer right-click`](/cua-driver/reference/cli/tools#cua-driver-computer-right-click) | Right-click a control. |
+| <span id="cua-driver-computer-hover"></span>[`cua-driver computer hover`](/cua-driver/reference/cli/tools#cua-driver-computer-hover) | Move the pointer over a point. |
+| <span id="cua-driver-computer-drag"></span>[`cua-driver computer drag`](/cua-driver/reference/cli/tools#cua-driver-computer-drag) | Drag from one point to another. |
+| <span id="cua-driver-computer-scroll"></span>[`cua-driver computer scroll`](/cua-driver/reference/cli/tools#cua-driver-computer-scroll) | Scroll at a point. |
+| <span id="cua-driver-computer-type"></span>[`cua-driver computer type`](/cua-driver/reference/cli/tools#cua-driver-computer-type) | Type text, at the caret or into a control. |
+| <span id="cua-driver-computer-key"></span>[`cua-driver computer key`](/cua-driver/reference/cli/tools#cua-driver-computer-key) | Press a navigation key, such as enter, tab or left. |
+| <span id="cua-driver-computer-shortcut"></span>[`cua-driver computer shortcut`](/cua-driver/reference/cli/tools#cua-driver-computer-shortcut) | Press a standard shortcut, such as copy, paste, save or find. |
+| <span id="cua-driver-computer-menu"></span>[`cua-driver computer menu`](/cua-driver/reference/cli/tools#cua-driver-computer-menu) | Choose a menu item by its exact path. |
+| <span id="cua-driver-computer-expect"></span>[`cua-driver computer expect`](/cua-driver/reference/cli/tools#cua-driver-computer-expect) | Wait for text to appear among the controls. |
+| <span id="cua-driver-computer-desktop"></span>[`cua-driver computer desktop`](/cua-driver/reference/cli/tools#cua-driver-computer-desktop) | Select the whole display and look at it. |
+| <span id="cua-driver-browser"></span>[`cua-driver browser`](/cua-driver/reference/cli/tools#cua-driver-browser) | Work in a web page through the browser itself. |
+| <span id="cua-driver-browser-tabs"></span>[`cua-driver browser tabs`](/cua-driver/reference/cli/tools#cua-driver-browser-tabs) | Show the tabs and the current page. |
+| <span id="cua-driver-browser-navigate"></span>[`cua-driver browser navigate`](/cua-driver/reference/cli/tools#cua-driver-browser-navigate) | Go to a URL. |
+| <span id="cua-driver-browser-click"></span>[`cua-driver browser click`](/cua-driver/reference/cli/tools#cua-driver-browser-click) | Click an element. |
+| <span id="cua-driver-browser-type"></span>[`cua-driver browser type`](/cua-driver/reference/cli/tools#cua-driver-browser-type) | Type text into the focused element or a selector. |
+| <span id="cua-driver-browser-scroll"></span>[`cua-driver browser scroll`](/cua-driver/reference/cli/tools#cua-driver-browser-scroll) | Scroll the page, or what is at a point. |
+| <span id="cua-driver-browser-eval"></span>[`cua-driver browser eval`](/cua-driver/reference/cli/tools#cua-driver-browser-eval) | Run JavaScript in the page and print its result. |
+| <span id="cua-driver-browser-cdp"></span>[`cua-driver browser cdp`](/cua-driver/reference/cli/tools#cua-driver-browser-cdp) | Send one Chrome DevTools Protocol command. |
+| <span id="cua-driver-browser-tab"></span>[`cua-driver browser tab`](/cua-driver/reference/cli/tools#cua-driver-browser-tab) | Switch to a tab. |
+| <span id="cua-driver-session"></span>[`cua-driver session`](/cua-driver/reference/cli/tools#cua-driver-session) | List, start or stop the sessions that commands share. |
+| <span id="cua-driver-session-list"></span>[`cua-driver session list`](/cua-driver/reference/cli/tools#cua-driver-session-list) | Show open sessions. |
+| <span id="cua-driver-session-start"></span>[`cua-driver session start`](/cua-driver/reference/cli/tools#cua-driver-session-start) | Open a session. |
+| <span id="cua-driver-session-stop"></span>[`cua-driver session stop`](/cua-driver/reference/cli/tools#cua-driver-session-stop) | End a session and forget its selection, views and isolated browser. |
+
 ### Serve and configure
 
-Serve MCP and call tools from the shell; connect agents; run the daemon; grant permissions and diagnose; update and configure the driver. [Reference](/cua-driver/reference/cli/serve-and-configure).
+Serve MCP; connect agents; run the daemon; grant macOS permissions and diagnose; update and configure the driver. [Reference](/cua-driver/reference/cli/serve-and-configure).
 
 | Command | Description |
 | --- | --- |
 | <span id="cua-driver-mcp"></span>[`cua-driver mcp`](/cua-driver/reference/cli/serve-and-configure#cua-driver-mcp) | Run the stdio MCP server. |
-| <span id="cua-driver-list-tools"></span>[`cua-driver list-tools`](/cua-driver/reference/cli/serve-and-configure#cua-driver-list-tools) | List every registered MCP tool with a one-line description. |
-| <span id="cua-driver-describe"></span>[`cua-driver describe`](/cua-driver/reference/cli/serve-and-configure#cua-driver-describe) | Print a tool's full description and JSON input schema. |
-| <span id="cua-driver-call"></span>[`cua-driver call`](/cua-driver/reference/cli/serve-and-configure#cua-driver-call) | Invoke an MCP tool through the running daemon. |
 | <span id="cua-driver-connect"></span>[`cua-driver connect`](/cua-driver/reference/cli/serve-and-configure#cua-driver-connect) | Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver. |
 | <span id="cua-driver-mcp-config"></span>[`cua-driver mcp-config`](/cua-driver/reference/cli/serve-and-configure#cua-driver-mcp-config) | Print the MCP setup for one client and install its skill pack. |
 | <span id="cua-driver-skills"></span>[`cua-driver skills`](/cua-driver/reference/cli/serve-and-configure#cua-driver-skills) | Install, update, inspect, or remove the optional agent skill pack. |
@@ -40,13 +74,6 @@ Serve MCP and call tools from the shell; connect agents; run the daemon; grant p
 | <span id="cua-driver-serve"></span>[`cua-driver serve`](/cua-driver/reference/cli/serve-and-configure#cua-driver-serve) | Run Cua Driver as a long-running daemon. |
 | <span id="cua-driver-stop"></span>[`cua-driver stop`](/cua-driver/reference/cli/serve-and-configure#cua-driver-stop) | Ask the running daemon to exit gracefully. |
 | <span id="cua-driver-status"></span>[`cua-driver status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-status) | Report whether a Cua Driver daemon is running. |
-| <span id="cua-driver-sessions"></span>[`cua-driver sessions`](/cua-driver/reference/cli/serve-and-configure#cua-driver-sessions) | List content-free lifecycle summaries for sessions owned by the daemon. |
-| <span id="cua-driver-sessions-list"></span>[`cua-driver sessions list`](/cua-driver/reference/cli/serve-and-configure#cua-driver-sessions-list) | List live sessions. |
-| <span id="cua-driver-grant"></span>[`cua-driver grant`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant) | Manage live, in-memory runtime grants on a running daemon. |
-| <span id="cua-driver-grant-status"></span>[`cua-driver grant status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant-status) | Show active startup and live grants. |
-| <span id="cua-driver-grant-existing-profile"></span>[`cua-driver grant existing-profile`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant-existing-profile) | Grant attachment to existing logged-in Chromium browser profiles. |
-| <span id="cua-driver-grant-revoke"></span>[`cua-driver grant revoke`](/cua-driver/reference/cli/serve-and-configure#cua-driver-grant-revoke) | Immediately revoke an active grant and close the connections it backs. |
-| <span id="cua-driver-revoke"></span>[`cua-driver revoke`](/cua-driver/reference/cli/serve-and-configure#cua-driver-revoke) | Revoke one session, one active grant, or every live authorization scope. |
 | <span id="cua-driver-autostart"></span>[`cua-driver autostart`](/cua-driver/reference/cli/serve-and-configure#cua-driver-autostart) | Manage platform-native daemon autostart. |
 | <span id="cua-driver-autostart-enable"></span>[`cua-driver autostart enable`](/cua-driver/reference/cli/serve-and-configure#cua-driver-autostart-enable) | Register the autostart entry. |
 | <span id="cua-driver-autostart-disable"></span>[`cua-driver autostart disable`](/cua-driver/reference/cli/serve-and-configure#cua-driver-autostart-disable) | Remove the autostart entry. |
@@ -55,10 +82,6 @@ Serve MCP and call tools from the shell; connect agents; run the daemon; grant p
 | <span id="cua-driver-permissions"></span>[`cua-driver permissions`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions) | Inspect or request macOS permission grants (macOS only). |
 | <span id="cua-driver-permissions-status"></span>[`cua-driver permissions status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions-status) | Show whether Cua Driver can use your mouse and keyboard and see your screen. |
 | <span id="cua-driver-permissions-grant"></span>[`cua-driver permissions grant`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions-grant) | Walk through both switches one at a time, then confirm with a test screenshot. |
-| <span id="cua-driver-permissions-vnc"></span>[`cua-driver permissions vnc`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions-vnc) | Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at. |
-| <span id="cua-driver-permissions-vnc-shot"></span>[`cua-driver permissions vnc shot`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions-vnc-shot) | Save a PNG of the whole screen, readable only by you. |
-| <span id="cua-driver-permissions-vnc-click"></span>[`cua-driver permissions vnc click`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions-vnc-click) | Click at a pixel of the screenshot and log what the click approves. |
-| <span id="cua-driver-permissions-vnc-type-env"></span>[`cua-driver permissions vnc type-env`](/cua-driver/reference/cli/serve-and-configure#cua-driver-permissions-vnc-type-env) | Type the value of an environment variable, then press Return. |
 | <span id="cua-driver-kwin-capture"></span>[`cua-driver kwin-capture`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture) | Turn exact KWin window capture and activation on or off (Linux). |
 | <span id="cua-driver-kwin-capture-status"></span>[`cua-driver kwin-capture status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-status) | Show the setting, the desktop entry and the Cua KWin helper. |
 | <span id="cua-driver-kwin-capture-on"></span>[`cua-driver kwin-capture on`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
@@ -84,22 +107,17 @@ Serve MCP and call tools from the shell; connect agents; run the daemon; grant p
 | <span id="cua-driver-channel-set"></span>[`cua-driver channel set`](/cua-driver/reference/cli/serve-and-configure#cua-driver-channel-set) | Save stable or nightly as the update channel. |
 | <span id="cua-driver-version"></span>[`cua-driver version`](/cua-driver/reference/cli/serve-and-configure#cua-driver-version) | Print the version. |
 
-### Perception and recording
+### Recording
 
-Perception and trajectory recording. [Reference](/cua-driver/reference/cli/perception-and-recording).
+Record what agents do, as pictures and video. [Reference](/cua-driver/reference/cli/recording).
 
 | Command | Description |
 | --- | --- |
-| <span id="cua-driver-perception"></span>[`cua-driver perception`](/cua-driver/reference/cli/perception-and-recording#cua-driver-perception) | Manage the optional cua-perception worker and parse a local PNG with it. |
-| <span id="cua-driver-perception-install"></span>[`cua-driver perception install`](/cua-driver/reference/cli/perception-and-recording#cua-driver-perception-install) | Download, verify and install the worker bundle. |
-| <span id="cua-driver-perception-status"></span>[`cua-driver perception status`](/cua-driver/reference/cli/perception-and-recording#cua-driver-perception-status) | Show the installed version, source and path. |
-| <span id="cua-driver-perception-remove"></span>[`cua-driver perception remove`](/cua-driver/reference/cli/perception-and-recording#cua-driver-perception-remove) | Delete the installed bundle. |
-| <span id="cua-driver-perception-parse"></span>[`cua-driver perception parse`](/cua-driver/reference/cli/perception-and-recording#cua-driver-perception-parse) | Parse one local PNG into canonical visual regions. |
-| <span id="cua-driver-recording"></span>[`cua-driver recording`](/cua-driver/reference/cli/perception-and-recording#cua-driver-recording) | Control trajectory recording on a running daemon. |
-| <span id="cua-driver-recording-start"></span>[`cua-driver recording start`](/cua-driver/reference/cli/perception-and-recording#cua-driver-recording-start) | Start trajectory recording to a directory. |
-| <span id="cua-driver-recording-stop"></span>[`cua-driver recording stop`](/cua-driver/reference/cli/perception-and-recording#cua-driver-recording-stop) | Stop trajectory recording. |
-| <span id="cua-driver-recording-status"></span>[`cua-driver recording status`](/cua-driver/reference/cli/perception-and-recording#cua-driver-recording-status) | Print the current recording state. |
-| <span id="cua-driver-recording-render"></span>[`cua-driver recording render`](/cua-driver/reference/cli/perception-and-recording#cua-driver-recording-render) | Render a recorded trajectory directory to an MP4. |
+| <span id="cua-driver-recording"></span>[`cua-driver recording`](/cua-driver/reference/cli/recording#cua-driver-recording) | Control trajectory recording on a running daemon. |
+| <span id="cua-driver-recording-start"></span>[`cua-driver recording start`](/cua-driver/reference/cli/recording#cua-driver-recording-start) | Start trajectory recording to a directory. |
+| <span id="cua-driver-recording-stop"></span>[`cua-driver recording stop`](/cua-driver/reference/cli/recording#cua-driver-recording-stop) | Stop trajectory recording. |
+| <span id="cua-driver-recording-status"></span>[`cua-driver recording status`](/cua-driver/reference/cli/recording#cua-driver-recording-status) | Print the current recording state. |
+| <span id="cua-driver-recording-render"></span>[`cua-driver recording render`](/cua-driver/reference/cli/recording#cua-driver-recording-render) | Render a recorded trajectory directory to an MP4. |
 
 ## Global options
 
@@ -110,6 +128,6 @@ Perception and trajectory recording. [Reference](/cua-driver/reference/cli/perce
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error). |
-| `2` | Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`. |
+| `1` | Failure: the daemon is not running or is incompatible, a tool returned an error, or the operation failed. |
+| `2` | Invalid input: an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`. |
 | `64` | Usage error: an unknown or missing command, option or value, or conflicting options. |

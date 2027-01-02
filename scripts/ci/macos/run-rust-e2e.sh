@@ -396,8 +396,8 @@ if [[ "${PREFLIGHT_EXIT}" != 0 ]]; then
 fi
 
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
-  run_test protected-permission-prompt-socket "${test_runner[@]}" test -p cua-driver \
-    --test permission_prompt_authorization_test -- --test-threads=1
+  run_test host-policy "${test_runner[@]}" test -p cua-driver \
+    --test host_policy_test -- --test-threads=1
   run_test protected-host-self-launch "${test_runner[@]}" test -p platform-macos \
     --lib os::launch::tests -- --test-threads=1
   run_test sdk-runtime-contract "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1

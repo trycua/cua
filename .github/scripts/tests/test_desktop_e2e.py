@@ -36,9 +36,8 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, host):
     if host == "linux":
         script = (ROOT / "scripts/ci/linux/run-rust-e2e.sh").read_text()
         required = {"cua-driver-sdk"}
-        # The X11 bundles exclude the Wayland-only and model-backed cases.
-        for target in ("wayland_overlay_idle_test", "wayland_presentation_latency_test",
-                       "perception_s1_decision_loop_test"):
+        # The X11 bundles exclude the Wayland-only cases.
+        for target in ("wayland_overlay_idle_test", "wayland_presentation_latency_test"):
             assert target in script
             script = script.replace("--test " + target, "")
     elif host == "win32":

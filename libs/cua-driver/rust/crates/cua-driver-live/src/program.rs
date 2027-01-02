@@ -745,7 +745,7 @@ pub fn inventory(menus: bool, desktop: bool) -> Value {
             "view":{"type":"integer","description":"Required with actions."},
             "window":{"type":"integer","description":"Switch by ID without actions."},
             "query":{"type":"string","maxLength":256,"description":"Row filter, a|b for either."},
-            "format":{"type":"string","enum":["png","jpeg"]},
+            "format":{"type":"string","enum":["png","jpeg"],"description":"Image format."},
             "quality":{"type":"integer","minimum":1,"maximum":95,"description":"JPEG only."},
             "max_width":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Pixel cap. Use returned coordinates."},
             "image_only":{"type":"boolean","description":"Omit control rows."},

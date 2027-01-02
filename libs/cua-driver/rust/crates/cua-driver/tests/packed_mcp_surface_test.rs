@@ -254,7 +254,7 @@ fn mcp_lists_and_routes_exactly_three_tools() {
         );
         if uri == "skill://cua-driver/BROWSER.md" {
             assert!(
-                content.contains("Page.navigate")
+                content.contains("\"navigate\"")
                     && !content.contains("sleep_ms")
                     && content.contains("V8")
             );

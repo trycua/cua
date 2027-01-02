@@ -281,9 +281,9 @@ record_overlay_limitation() {
 }
 
 if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
-  run_test protected-permission-prompt-socket \
+  run_test host-policy \
     "${test_runner[@]}" test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-      --test permission_prompt_authorization_test -- --test-threads=1
+      --test host_policy_test -- --test-threads=1
   run_test private-worker-lifecycle \
     "${test_runner[@]}" test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test private_worker_test -- --test-threads=1

@@ -754,28 +754,16 @@ fi
             )
         )
 
-        self.assertEqual(
-            expected["baseTools"], sorted(expected["baseTools"])
-        )
-        self.assertEqual(
-            len(expected["baseTools"]), len(set(expected["baseTools"]))
-        )
-        self.assertEqual(
-            expected["packedTools"], ["apps", "browser", "computer"]
-        )
-        for platform, snapshot in (
-            ("darwin", "macos"),
-            ("linux", "linux"),
-            ("win32", "windows"),
-        ):
-            with self.subTest(platform=platform):
+        self.assertEqual(expected["tools"], ["apps", "browser", "computer"])
+        for snapshot in ("macos", "linux", "windows"):
+            with self.subTest(platform=snapshot):
                 registry = json.loads(
                     self.read(
                         f"scripts/docs-generators/cli-specs/cua-driver-mcp-{snapshot}.json"
                     )
                 )
                 self.assertCountEqual(
-                    expected["baseTools"] + expected["platformTools"][platform],
+                    expected["tools"],
                     [tool["name"] for tool in registry["tools"]],
                 )
 

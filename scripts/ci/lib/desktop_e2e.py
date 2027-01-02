@@ -19,7 +19,7 @@ HOST = sys.platform
 EXE = ".exe" if HOST == "win32" else ""
 
 SHARED = """
-permission_prompt_authorization_test runtime_configuration private_worker_test
+host_policy_test runtime_configuration private_worker_test
 cross_platform_behavior_test
 """
 MAC_NATIVE = """

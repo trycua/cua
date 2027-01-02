@@ -311,7 +311,7 @@ class RepositoryContracts(unittest.TestCase):
             for name, fields in zip(parts[1::2], parts[2::2])
         }
         required = fixture["commands"]
-        self.assertGreaterEqual(len(required), 28, "removing a public command is a breaking change")
+        self.assertGreaterEqual(len(required), 25, "removing a public command is a breaking change")
         self.assertEqual(set(required) - set(variants), set(), "args.rs lost a public command")
         for command, option in (("doctor", "fix"), ("update", "apply")):
             self.assertIn([f"--{option}", "flag"], required[command])

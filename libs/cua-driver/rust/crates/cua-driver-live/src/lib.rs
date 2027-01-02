@@ -1370,9 +1370,9 @@ async fn close(camera: &mut Option<Camera>) {
 }
 
 /// The three tools as a client of this platform's full surface sees them, for
-/// documentation and agent configuration.
+/// documentation and agent configuration. Independent of the running desktop.
 pub fn tool_list() -> Value {
-    let mut tools = program::inventory(os::menus(true), true);
+    let mut tools = program::inventory(true, true);
     let list = tools["tools"].as_array_mut().expect("tool list");
     list.insert(0, apps::tool(true, true));
     list.push(browser::tool());

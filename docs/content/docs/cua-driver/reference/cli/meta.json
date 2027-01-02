@@ -2,7 +2,8 @@
   "title": "CLI",
   "pages": [
     "index",
+    "tools",
     "serve-and-configure",
-    "perception-and-recording"
+    "recording"
   ]
 }

@@ -92,7 +92,7 @@ class AptPolicy(unittest.TestCase):
             ("ci-hyprland-plugin", "unit", None, "clang-18 ninja-build python3-venv libxkbcommon-dev xkb-data"),
             ("ci-cua-driver-installer-compat", "install", linux, runtime),
             ("monitor-branded-installers", "canary", linux, runtime),
-            ("cd-cua-perception", "input", f"needs.resolve.outputs.publish != 'true' && {linux}", build),
+            ("cd-cua-perception", "input", f"needs.resolve.outputs.publish != 'true' && {linux}", runtime),
             ("cd-cua-perception", "verify", linux, runtime),
         ):
             with self.subTest(workflow=name, job=job):

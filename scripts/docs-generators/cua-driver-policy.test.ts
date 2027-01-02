@@ -6,11 +6,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { extractDocumentation, resolveDriverBinary, type DumpDocsOutput } from './cua-driver';
 
-test('native docs are complete while ordinary discovery remains policy-filtered', (t) => {
+test('the docs list every tool, whatever the host policy limits', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'cua-docs-policy-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const policy = join(directory, 'policy.yaml');
-  const content = 'allow:\n  tools: [get_window_state]\n';
+  const content = 'desktop: false\ndisabled_tools: [list_windows]\n';
   writeFileSync(policy, content);
   const binary = resolveDriverBinary();
   const environment = {
@@ -18,19 +18,15 @@ test('native docs are complete while ordinary discovery remains policy-filtered'
     CUA_DRIVER_POLICY_FILE: policy,
     CUA_DRIVER_MANAGED_POLICY_FILE: policy,
   };
-  const ordinary = (): DumpDocsOutput =>
-    JSON.parse(
-      execFileSync(binary, ['dump-docs', '--type', 'all'], { encoding: 'utf8', env: environment })
-    );
-  const before = ordinary();
-  assert.deepEqual(
-    before.mcp.tools.map((tool) => tool.name),
-    ['get_window_state']
+  const limited: DumpDocsOutput = JSON.parse(
+    execFileSync(binary, ['dump-docs', '--type', 'all'], { encoding: 'utf8', env: environment })
   );
-  const complete = extractDocumentation(binary);
-  assert.ok(complete.mcp.tools.length > before.mcp.tools.length);
-  assert.deepEqual(extractDocumentation(binary, environment), complete);
-  assert.deepEqual(ordinary(), before);
+  const complete = extractDocumentation(binary, environment);
+  assert.deepEqual(
+    complete.mcp.tools.map((tool) => tool.name),
+    ['apps', 'computer', 'browser']
+  );
+  assert.deepEqual(limited.mcp, complete.mcp);
   assert.equal(readFileSync(policy, 'utf8'), content);
   assert.equal(environment.CUA_DRIVER_POLICY_FILE, policy);
   assert.equal(environment.CUA_DRIVER_MANAGED_POLICY_FILE, policy);

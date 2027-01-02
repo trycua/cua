@@ -17,12 +17,12 @@ import {
 import { stableJson } from './lib/mdx';
 
 const CLI_COMMANDS = [
-  'mcp', 'list-tools', 'describe', 'call', 'dump-docs', 'serve', 'stop', 'status', 'sessions',
-  'grant', 'revoke', 'autostart', 'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test', 'recording', 'config', 'telemetry',
-  'perception', 'version', 'connect', 'mcp-config', 'skills', 'manifest', 'update', 'check-update', 'channel',
+  'apps', 'computer', 'browser', 'session', 'mcp', 'dump-docs', 'serve', 'stop', 'status',
+  'autostart', 'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test', 'recording', 'config', 'telemetry',
+  'version', 'connect', 'mcp-config', 'skills', 'manifest', 'update', 'check-update', 'channel',
 ];
 
-function docs(description = 'Inspect the native tree.'): DumpDocsOutput {
+function docs(description = 'Control the selected app.'): DumpDocsOutput {
   return {
     cli: {
       name: 'cua-driver',
@@ -34,12 +34,12 @@ function docs(description = 'Inspect the native tree.'): DumpDocsOutput {
       version: '1.0.0',
       tools: [
         {
-          name: 'get_window_state',
+          name: 'computer',
           description,
           input_schema: {
             type: 'object',
-            required: ['pid'],
-            properties: { pid: { type: 'integer', description: 'Native process.' } },
+            required: ['view'],
+            properties: { view: { type: 'integer', description: 'Required with actions.' } },
           },
         },
       ],
@@ -83,7 +83,7 @@ function specDir(t: { after: (fn: () => void) => void }): { out: string; specs: 
   const specs = join(root, 'specs');
   mkdirSync(specs);
   for (const p of referencePlatforms) {
-    writeFileSync(snapshotPath(p, specs), stableJson(mcpSnapshot(docs(`${p.name} tree.`).mcp)));
+    writeFileSync(snapshotPath(p, specs), stableJson(mcpSnapshot(docs(`${p.name} app.`).mcp)));
   }
   return { out: join(root, 'reference'), specs };
 }
@@ -91,20 +91,20 @@ function specDir(t: { after: (fn: () => void) => void }): { out: string; specs: 
 test('each host refreshes only its own registry snapshot; pages merge all three', (t) => {
   const { out, specs } = specDir(t);
   const linux = referencePlatform('linux');
-  const files = referenceFiles(docs('Fresh Linux tree.'), linux, out, specs);
+  const files = referenceFiles(docs('Fresh Linux app.'), linux, out, specs);
   const snapshots = [...files.keys()].filter((f) => f.startsWith(specs)).map((f) => basename(f)).sort();
   assert.deepEqual(snapshots, ['cua-driver-mcp-linux.json', 'cua-driver.json']);
-  const page = files.get(join(out, 'mcp-tools', 'apps-windows-and-screen.mdx'))!;
+  const page = files.get(join(out, 'mcp-tools', 'computer.mdx'))!;
   assert.ok(page.includes("<Tabs items={['macOS', 'Linux', 'Windows']}"));
-  assert.ok(page.includes('Fresh Linux tree.') && page.includes('macOS tree.') && page.includes('Windows tree.'));
+  assert.ok(page.includes('Fresh Linux app.') && page.includes('macOS app.') && page.includes('Windows app.'));
   // The shared parameter is listed once, outside the tabs.
-  assert.ok(page.includes('<span id="get_window_state--pid"></span>`pid` | `integer` | required | Native process. |'));
+  assert.ok(page.includes('<span id="computer--view"></span>`view` | `integer` | required | Required with actions. |'));
 });
 
 test('pages are identical whichever host renders them', (t) => {
   const { out, specs } = specDir(t);
   const pages = (host: string) =>
-    [...referenceFiles(docs(`${referencePlatform(host).name} tree.`), referencePlatform(host), out, specs)]
+    [...referenceFiles(docs(`${referencePlatform(host).name} app.`), referencePlatform(host), out, specs)]
       .filter(([f]) => f.endsWith('.mdx'))
       .map(([f, c]) => `${f}\n${c}`)
       .join('\n');
@@ -123,11 +123,11 @@ test('undocumentedParameters lists top-level params with a missing or blank desc
   const snapshot = mcpSnapshot(docs().mcp);
   assert.deepEqual(undocumentedParameters(snapshot), []);
   snapshot.tools[0].input_schema.properties = {
-    pid: { type: 'integer', description: 'Native process.' },
+    view: { type: 'integer', description: 'Required with actions.' },
     window_id: { type: 'integer' },
     query: { type: 'string', description: '  ' },
   };
-  assert.deepEqual(undocumentedParameters(snapshot), ['get_window_state.window_id', 'get_window_state.query']);
+  assert.deepEqual(undocumentedParameters(snapshot), ['computer.window_id', 'computer.query']);
 });
 
 // Every parameter in a committed native snapshot must carry a description:

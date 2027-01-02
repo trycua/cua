@@ -362,8 +362,8 @@ function Test-E2eRecordings {
 $script:FailureCount = 0
 
 if ($runSharedChecks) {
-    Invoke-CargoTest "protected permission prompt socket" @(
-        "test", "-p", "cua-driver", "--test", "permission_prompt_authorization_test", "--",
+    Invoke-CargoTest "host policy" @(
+        "test", "-p", "cua-driver", "--test", "host_policy_test", "--",
         "--test-threads=1"
     )
     Invoke-CargoTest "SDK runtime contract" @(

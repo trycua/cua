@@ -44,9 +44,6 @@ protocol_session_test::session_owned_cursor_state_is_independent | Draws the age
 protocol_session_test::overlay_hover_stays_alive | Draws the agent-cursor overlay window on the real display; manual disposable-desktop run only
 protocol_schema_test::cursor_settings_are_applied | Ignored on macOS only, where the settings need the overlay window on the real display; ci-rust-linux runs it unignored
 private_worker_test::service_untrusted_child_probe | Subprocess probe that the routed private_worker_test parent spawns itself; never a standalone row
-authorized_live_jev_use_demo_test::authorized_live_jev_no_matching_action_control | Needs the reviewed live Jev chooser and a protected credential; Actions deliberately runs only the mock chooser
-authorized_live_jev_use_demo_test::authorized_visual_only_primary_desktop_demo | Needs the reviewed live Jev chooser and a protected credential; its dispatch workflow (authorized-live-jev-use-demo) was removed in CUA-3571, so manual only
-authorized_live_jev_use_demo_test::authorized_visual_only_window_demo | Needs the reviewed live Jev chooser and a protected credential; its dispatch workflow (authorized-live-jev-use-demo) was removed in CUA-3571, so manual only
 
 # Packaged Notepad reads VK_PACKET ahead of translation (#4830). Manual on the Windows Space image.
 installed_app_notepad_windows_test::foreground_type_text_round_trips_through_notepad_save | Windows Space gate: packaged Notepad VK_PACKET read-ahead (#4830); record build, Notepad version, layout and IME

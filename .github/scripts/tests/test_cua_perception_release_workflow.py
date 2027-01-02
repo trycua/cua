@@ -105,9 +105,13 @@ def test_inputs_cover_every_target_and_publish_only_on_tag_runs() -> None:
     dry_run = steps["Install, parse, and remove the unsigned package"]
     assert dry_run["if"] == "needs.resolve.outputs.publish != 'true'"
     assert "--unsigned-archive" in dry_run["run"] and "--catalog" not in dry_run["run"]
-    # The published Driver may predate the change under review.
-    assert "target/debug/$DRIVER" in dry_run["run"]
-    assert "scripts/install" not in run_text(job)
+    # Checked with the last Driver that can install the worker, not the newest.
+    assert workflow()["env"]["CONSUMER_DRIVER_VERSION"] == "0.91.1"
+    assert '--driver "$CUA_DRIVER_BINARY"' in dry_run["run"]
+    installs = [step for name, step in steps.items() if name.startswith("Install the Cua Driver")]
+    assert len(installs) == 2
+    for step in installs:
+        assert step["env"]["CUA_DRIVER_RS_VERSION"] == "${{ env.CONSUMER_DRIVER_VERSION }}"
     assert "bind-source" in run_text(job) and "perception_release.py validate" in run_text(job)
     assert "--require-hashes" in run_text(job)
 

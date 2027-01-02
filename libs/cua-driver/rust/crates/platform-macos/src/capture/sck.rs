@@ -87,6 +87,7 @@ fn on_list<T>(
     gave_up: &AtomicBool,
     read: impl Fn(&SCShareableContent) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<T> {
+    crate::capture_owner::claim()?;
     let look = |listed: Arc<Listed>| listed.content.as_ref().map_or(Ok(None), &read);
     if let Some(Ok(Some(found))) = held(all).map(look) {
         return Ok(found);
@@ -399,6 +400,7 @@ pub(super) fn display(
     policy: Option<&CaptureFilter>,
     gave_up: &AtomicBool,
 ) -> anyhow::Result<Shot> {
+    crate::capture_owner::claim()?;
     if let Some(policy) = policy {
         return filtered_display(id, leave_out, cap, policy, gave_up);
     }

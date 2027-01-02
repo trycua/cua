@@ -27,6 +27,8 @@ pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod capture_consent;
 #[cfg(target_os = "macos")]
+mod capture_owner;
+#[cfg(target_os = "macos")]
 mod clipboard;
 #[cfg(target_os = "macos")]
 pub mod cursor;

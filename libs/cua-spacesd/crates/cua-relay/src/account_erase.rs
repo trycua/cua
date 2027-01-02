@@ -28,10 +28,15 @@
 //! idempotent (a second call, or an unknown account, answers 200 with zero
 //! counts) and resumable (a failed write answers 500 with
 //! `"complete": false`, and the same call again finishes the job: every
-//! store is rewritten on each call). That is also the answer while old audit
-//! files set aside for their size are read for the account
-//! (`audit_archive`, [`crate::archive_erasure`]): everything else is done by
-//! then, and that goes on without the caller. The answer holds counts only, plus
+//! store is rewritten on each call). The account's addresses come from the
+//! stores that are erased, so they are saved before the first one is
+//! ([`crate::devices::DeviceStore::begin_erase`]) and until the last one is:
+//! the same call finishes the job after a restart too, whether or not it
+//! names them. If they cannot be saved nothing is erased. An erasure is
+//! also incomplete while old audit files set aside for their size are read
+//! for the account (`audit_archive`, [`crate::archive_erasure`]): everything
+//! else is done by then, and that goes on without the caller. The answer
+//! holds counts only, plus
 //! the PostHog distinct id the relay used for the account, so the caller
 //! can delete that person in PostHog. Logs name the account by a short
 //! keyed tag only ([`crate::ident`]).
@@ -139,18 +144,15 @@ async fn run(
     let erasing = relay.begin_erase(sub);
     erasing.requests_done().await;
     // The addresses the caller named plus every one the relay itself holds
-    // for the account, found before anything is erased (by an earlier call
-    // that failed, too).
+    // for the account, found before anything is erased.
     let mut emails: Vec<String> = given.to_vec();
-    let mut held: Vec<String> = relay.erasures.remembered_emails(sub);
-    held.extend(
-        relay
-            .directory
-            .all()
-            .into_iter()
-            .filter(|r| r.owner.id == sub)
-            .filter_map(|r| r.owner.email),
-    );
+    let mut held: Vec<String> = relay
+        .directory
+        .all()
+        .into_iter()
+        .filter(|r| r.owner.id == sub)
+        .filter_map(|r| r.owner.email)
+        .collect();
     held.extend(
         relay
             .meter
@@ -169,7 +171,13 @@ async fn run(
             emails.push(e);
         }
     }
-    relay.erasures.remember_emails(sub, &emails);
+    // On disk before anything is erased, with those an earlier call that did
+    // not finish had found: the stores may no longer hold them.
+    let emails = relay
+        .devices
+        .begin_erase(sub, &emails)
+        .await
+        .map_err(|e| failed("erasure", e))?;
     let emails = &emails[..];
     let mut people = vec![sub.to_owned()];
     people.extend(emails.iter().cloned());
@@ -350,7 +358,12 @@ async fn run(
         }
         Err(e) => return Err(failed("audit_archive", e)),
     }
-    relay.erasures.forget_emails(sub);
+    // Nothing names the account any more but the record of its erasure.
+    relay
+        .devices
+        .end_erase(sub)
+        .await
+        .map_err(|e| failed("erasure", e))?;
 
     Ok(serde_json::json!({
         "machines": machine_ids.len(),

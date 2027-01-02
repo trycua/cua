@@ -15,6 +15,12 @@
 //! restart goes on with it. What was done is remembered by keyed hashes, so
 //! that asking again ([`Inner::is_erased`]) answers without reading
 //! the files again. Nobody is told an erasure is complete before that.
+//!
+//! The same file holds the accounts whose erasure is under way, with every
+//! address found for them, from before the first store is erased
+//! ([`Inner::begin`]) until the last one is ([`Inner::end`]). The stores are
+//! where the addresses come from, so a call that finishes the job after a
+//! crash finds them only here.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +39,8 @@ pub(crate) const FILE_SUFFIX: &str = ".audit-erasures.json";
 /// What the keyed hashes of names start from.
 const HASH_DOMAIN: &[u8] = b"cua-relay audit-erasure name v1\0";
 
-/// Accounts waiting at once. Past it an erasure stays incomplete and its
-/// caller asks again.
+/// Accounts waiting at once, and accounts being erased at once. Past it an
+/// erasure stays incomplete and its caller asks again.
 const MAX_PENDING: usize = 10_000;
 /// Finished accounts remembered. One forgotten is looked for again.
 const MAX_DONE: usize = 10_000;
@@ -48,6 +54,16 @@ const BATCH: usize = 64;
 struct Job {
     account: String,
     emails: Vec<String>,
+}
+
+impl Job {
+    fn add(&mut self, emails: &[String]) {
+        for email in emails {
+            if !self.emails.contains(email) {
+                self.emails.push(email.clone());
+            }
+        }
+    }
 }
 
 /// An account that was taken out, its names as keyed hashes.
@@ -64,6 +80,9 @@ struct Done {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Saved {
+    /// Accounts whose erasure began and has not finished.
+    #[serde(default)]
+    erasing: Vec<Job>,
     #[serde(default)]
     pending: Vec<Job>,
     #[serde(default)]
@@ -126,20 +145,16 @@ fn read_saved(path: &Path) -> std::io::Result<Saved> {
 
 impl ArchiveErasures {
     /// Goes on with what is saved at `path`. `audit_path` is the audit log's
-    /// active file; without one there is nothing to do, ever.
+    /// active file; without one there is nothing to do, ever. Fails when what
+    /// is saved cannot be read: it can be the only record of the addresses an
+    /// unfinished erasure still has to erase, so it is never replaced unread.
     pub(crate) fn open(
         path: Option<PathBuf>,
         audit_path: Option<PathBuf>,
         key: [u8; 32],
         storage: Arc<Storage>,
-    ) -> Self {
-        let saved = path.as_deref().map(read_saved).transpose();
-        let saved = saved.unwrap_or_else(|e| {
-            // Every caller in it was told its erasure is incomplete, and
-            // asks again.
-            tracing::error!(error = %e, "queued audit file erasures unreadable; starting anew");
-            None
-        });
+    ) -> std::io::Result<Self> {
+        let saved = path.as_deref().map(read_saved).transpose()?;
         let this = Self {
             inner: Arc::new(Inner {
                 audit_path,
@@ -155,7 +170,7 @@ impl ArchiveErasures {
             }),
         };
         this.inner.resume();
-        this
+        Ok(this)
     }
 
     /// Waits until the saved queue is on disk (tests).
@@ -190,18 +205,67 @@ impl Inner {
         }
     }
 
-    /// Has `account`, known by `emails` too, taken out of the files set
-    /// aside. Does not wait for that (see [`Self::is_erased`]), but lists the
-    /// state directory: not for an async worker.
-    pub(crate) fn request(self: &Arc<Self>, account: &str, emails: &[String]) {
-        match self.files() {
-            Ok(files) if files.is_empty() => {
-                self.forget_all(&mut self.lock());
-                return;
+    /// Records that the erasure of `account` began. Returns every address it
+    /// is known by: `emails` and those of an earlier call that did not finish.
+    /// No store may be erased before the write is done. Saved on each call,
+    /// so that one after a failed write makes it again. Touches no disk
+    /// itself.
+    pub(crate) fn begin(
+        &self,
+        account: &str,
+        emails: &[String],
+    ) -> std::io::Result<(Vec<String>, Durable)> {
+        let mut state = self.lock();
+        let Saved {
+            erasing, pending, ..
+        } = &mut state.saved;
+        let at = match erasing.iter().position(|j| j.account == account) {
+            Some(at) => at,
+            None if erasing.len() < MAX_PENDING => {
+                erasing.push(Job {
+                    account: account.to_owned(),
+                    emails: Vec::new(),
+                });
+                erasing.len() - 1
             }
+            None => {
+                return Err(std::io::Error::other(
+                    "too many account erasures have not finished",
+                ))
+            }
+        };
+        let job = &mut erasing[at];
+        job.add(emails);
+        // Queued by a relay that did not record the erasure itself.
+        if let Some(queued) = pending.iter().find(|j| j.account == account) {
+            job.add(&queued.emails);
+        }
+        let known = job.emails.clone();
+        Ok((known, self.save(&state.saved)))
+    }
+
+    /// Forgets `account`: every store is erased, and so are the files set
+    /// aside ([`Self::is_erased`]). The erasure is complete once this is
+    /// written. Touches no disk itself.
+    pub(crate) fn end(&self, account: &str) -> Durable {
+        let mut state = self.lock();
+        state.saved.erasing.retain(|j| j.account != account);
+        // Left only if the files themselves are gone.
+        state.saved.pending.retain(|j| j.account != account);
+        self.save(&state.saved)
+    }
+
+    /// Queues `account`, known by `emails` too, to be taken out of the files
+    /// set aside. Once that is written, [`Self::resume`] starts the work;
+    /// [`Self::is_erased`] tells when it is done. Saved on each call, so that
+    /// one after a failed write makes it again. Lists the state directory:
+    /// not for an async worker.
+    pub(crate) fn request(&self, account: &str, emails: &[String]) -> Durable {
+        match self.files() {
+            Ok(files) if files.is_empty() => return self.forget_all(&mut self.lock()),
             Ok(files) => {
                 if self.done(&self.lock(), account, emails, &names_of(&files)) {
-                    return;
+                    return Durable::ready();
                 }
             }
             // Looked at again by the thread.
@@ -209,27 +273,17 @@ impl Inner {
         }
         let mut state = self.lock();
         let pending = &mut state.saved.pending;
-        let mut changed = false;
         if let Some(job) = pending.iter_mut().find(|j| j.account == account) {
-            for email in emails {
-                if !job.emails.contains(email) {
-                    job.emails.push(email.clone());
-                    changed = true;
-                }
-            }
+            job.add(emails);
         } else if pending.len() < MAX_PENDING {
             pending.push(Job {
                 account: account.to_owned(),
                 emails: emails.to_vec(),
             });
-            changed = true;
         } else {
             tracing::error!("too many accounts wait to be taken out of old audit files");
         }
-        if changed {
-            self.save(&state.saved).detach();
-        }
-        self.start(&mut state);
+        self.save(&state.saved)
     }
 
     /// Whether no file set aside names `account` or `emails` any more. Lists
@@ -281,11 +335,16 @@ impl Inner {
             .replace(move |out| serde_json::to_writer(out, &saved).map_err(std::io::Error::other))
     }
 
-    fn forget_all(&self, state: &mut State) {
-        if !state.saved.pending.is_empty() || !state.saved.done.is_empty() {
-            state.saved = Saved::default();
-            self.save(&state.saved).detach();
+    /// Forgets the queue and what was done, for when no file is set aside.
+    /// The accounts being erased stay: their other stores may not be done.
+    fn forget_all(&self, state: &mut State) -> Durable {
+        let Saved { pending, done, .. } = &mut state.saved;
+        if pending.is_empty() && done.is_empty() {
+            return Durable::ready();
         }
+        pending.clear();
+        done.clear();
+        self.save(&state.saved)
     }
 
     /// `name` under the audit key, which also makes the audit chain's MACs:
@@ -318,7 +377,9 @@ impl Inner {
     fn work(&self) {
         let _running = Running(self);
         if matches!(self.files(), Ok(files) if files.is_empty()) {
-            self.forget_all(&mut self.lock());
+            // Nobody waits for it: each erasure writes this file again before
+            // it is complete, and a restart comes here again.
+            self.forget_all(&mut self.lock()).detach();
         }
         loop {
             let batch: Vec<Job> = {
@@ -399,7 +460,7 @@ impl Inner {
         let accounts: Vec<String> = batch.iter().map(|j| self.hash(&j.account)).collect();
         let written = {
             let mut state = self.lock();
-            let Saved { pending, done } = &mut state.saved;
+            let Saved { pending, done, .. } = &mut state.saved;
             for (job, account) in batch.iter().zip(&accounts) {
                 // One that was asked for with more addresses meanwhile stays.
                 pending.retain(|j| j != job);
@@ -430,7 +491,7 @@ impl Inner {
         // On this thread of its own, with nothing locked.
         let written = written.wait_blocking();
         let mut state = self.lock();
-        let Saved { pending, done } = &mut state.saved;
+        let Saved { pending, done, .. } = &mut state.saved;
         if let Err(e) = written {
             done.retain(|d| !accounts.contains(&d.account));
             for job in batch {

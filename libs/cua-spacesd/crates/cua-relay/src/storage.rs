@@ -96,8 +96,8 @@ pub mod store {
     /// `<state>.pending-deletions.json`: removed computers' Spaces still to
     /// delete on them.
     pub const PENDING_DELETIONS: &str = "pending_deletions";
-    /// `devices.json.audit-erasures.json`: erased accounts still to take out
-    /// of old audit files.
+    /// `devices.json.audit-erasures.json`: accounts whose erasure has not
+    /// finished, and those still to take out of old audit files.
     pub const AUDIT_ERASURES: &str = "audit_erasures";
     /// Every store, in report order.
     pub const ALL: [&str; 14] = [

@@ -695,6 +695,13 @@ under way, and goes on after a restart: accounts still to do wait, with their id
 and addresses, in `<devices>.audit-erasures.json`. Until it is done the erasure
 answers `"complete": false`. A copy you archived is yours to erase from.
 
+**An unfinished erasure.** `<devices>.audit-erasures.json` also holds the id and
+addresses of each account whose erasure has begun, written before anything is
+erased and removed when the erasure is complete. Repeating the call finishes the
+job, also after a restart and without naming the addresses again. If the file
+cannot be written the erasure answers `500` and erases nothing; if it cannot be
+read the relay does not start.
+
 Every replaced file goes through a temp file (`.<name>.<uuid>.tmp`); startup
 removes the ones a killed process left (counted in
 `cua_relay_state_temp_files_removed_total`). A torn last line of an

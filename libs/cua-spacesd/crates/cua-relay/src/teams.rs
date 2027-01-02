@@ -1205,18 +1205,17 @@ impl Teams {
                     changed += 1;
                 }
             }
-            let committed = if next != state.teams {
-                let undo = MapUndo::diff(&state.teams, &next);
-                state.teams = next;
-                Some(self.commit(&state, undo))
-            } else {
-                None
+            let undo = MapUndo::diff(&state.teams, &next);
+            state.teams = next;
+            // Written even if nothing changed: an earlier change that nobody
+            // waited for ([`Self::forget_machine`]) may not be on disk.
+            let committed = Committed {
+                durable: self.persist(&state),
+                undo,
             };
             (committed, changed)
         };
-        if let Some(c) = committed {
-            self.settle(c).await?;
-        }
+        self.settle(committed).await?;
         self.opened
             .lock()
             .expect("opened")

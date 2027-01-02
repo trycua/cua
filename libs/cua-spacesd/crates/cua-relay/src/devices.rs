@@ -1817,6 +1817,7 @@ impl DeviceStore {
             AuditLog::in_memory(),
             Arc::default(),
         )
+        .expect("nothing is read from disk")
     }
 
     /// An in-memory store with its clock and grace start pinned to `now`
@@ -1834,7 +1835,8 @@ impl DeviceStore {
             random_audit_key(),
             AuditLog::in_memory(),
             Arc::default(),
-        );
+        )
+        .expect("nothing is read from disk");
         *store.clock.get_mut().expect("clock") = Some(now);
         store
     }
@@ -1867,13 +1869,13 @@ impl DeviceStore {
         audit_key: [u8; 32],
         audit: AuditLog,
         storage: Arc<Storage>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let segment = audit.limits.segment;
         let sibling = |suffix: &str| {
             path.as_ref()
                 .map(|p| PathBuf::from(format!("{}{suffix}", p.display())))
         };
-        Self {
+        Ok(Self {
             file: StateFile::new(path.clone(), store::DEVICES, storage.clone()),
             audit_file: StateFile::journal(
                 sibling(AUDIT_FILE_SUFFIX),
@@ -1886,7 +1888,7 @@ impl DeviceStore {
                 sibling(AUDIT_FILE_SUFFIX),
                 audit_key,
                 storage.clone(),
-            ),
+            )?,
             sessions_file: StateFile::new(
                 sibling(SESSIONS_FILE_SUFFIX),
                 store::SESSIONS,
@@ -1902,7 +1904,7 @@ impl DeviceStore {
             storage,
             #[cfg(test)]
             clock: Mutex::new(None),
-        }
+        })
     }
 
     /// Loads (or starts, recording the start of the grace period) the store
@@ -1991,7 +1993,7 @@ impl DeviceStore {
             now_secs(),
             SESSIONS_READ_BYTES,
         )?;
-        let mut store = Self::with_state(Some(path), policy, state, audit_key, audit, storage);
+        let mut store = Self::with_state(Some(path), policy, state, audit_key, audit, storage)?;
         *store.sessions.get_mut().expect("sessions") = (sessions.live, sessions.log);
         // At start, before anything is served. A volume too full for these
         // two does not stop the relay: the failure is reported, memory has
@@ -3123,21 +3125,58 @@ impl DeviceStore {
         .await
     }
 
+    /// Records on disk that the erasure of `account` began, with every address
+    /// it is known by: `emails` and those an earlier call that did not finish
+    /// recorded. Returns them all. Nothing of the account may be erased before
+    /// this succeeded: the stores are where the addresses come from, and a
+    /// call after a crash gets them from here. [`Self::end_erase`] forgets
+    /// them.
+    pub async fn begin_erase(
+        &self,
+        account: &str,
+        emails: &[String],
+    ) -> std::io::Result<Vec<String>> {
+        let (known, written) = self.archives.inner.begin(account, emails)?;
+        written.await?;
+        Ok(known)
+    }
+
+    /// Forgets what [`Self::begin_erase`] recorded, once nothing names
+    /// `account` any more. The erasure is complete when this succeeded.
+    pub async fn end_erase(&self, account: &str) -> std::io::Result<()> {
+        self.archives.inner.end(account).await?;
+        Ok(())
+    }
+
     /// Erases everything this store holds for `account` (account deletion):
     /// its device records are deleted (not revoked), its sessions ended and
     /// the session journal rewritten without them, its whole audit chain
     /// dropped (other accounts' chains are separate and still verify) and
     /// its access-throttle entries forgotten. Oversized audit files that were
-    /// set aside are only queued to be searched: ask
-    /// [`Self::archives_erased`] for the outcome. Idempotent; every file is rewritten each call so a retry
-    /// after a failed write finishes the job.
+    /// set aside are only queued to be searched, which is on disk before
+    /// anything is erased: ask [`Self::archives_erased`] for the outcome.
+    /// Idempotent; every file is rewritten each call so a retry after a failed
+    /// write finishes the job.
     pub async fn erase_account(
         &self,
         account: &str,
         emails: &[String],
     ) -> Result<DeviceErase, DeviceError> {
+        // Only queued: the files can be huge, and what follows this (grants,
+        // pairing codes, the pool) must not wait for them.
+        let queued = {
+            let inner = self.archives.inner.clone();
+            let (account, emails) = (account.to_owned(), emails.to_vec());
+            tokio::task::spawn_blocking(move || inner.request(&account, &emails))
+                .await
+                .map_err(|e| DeviceError::Storage(e.to_string()))?
+        };
+        queued
+            .await
+            .map_err(|e| DeviceError::Storage(e.to_string()))?;
+        self.archives.inner.resume();
         let mut out = DeviceErase::default();
-        // Devices first, persisted before they leave memory.
+        // Then the devices, persisted before they leave memory.
         let mut ids: Vec<String> = Vec::new();
         {
             let mut gone = Vec::new();
@@ -3200,13 +3239,6 @@ impl DeviceStore {
             }
         };
         audit_written
-            .await
-            .map_err(|e| DeviceError::Storage(e.to_string()))?;
-        // Only queued: the files can be huge, and what follows this (grants,
-        // pairing codes, the pool) must not wait for them.
-        let inner = self.archives.inner.clone();
-        let (account, emails) = (account.to_owned(), emails.to_vec());
-        tokio::task::spawn_blocking(move || inner.request(&account, &emails))
             .await
             .map_err(|e| DeviceError::Storage(e.to_string()))?;
         Ok(out)
@@ -4461,10 +4493,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = with_old_log(dir.path());
         let store = open_small(&path);
-        // A directory in the file's place: nothing can be saved there.
-        let saved = dir.path().join("devices.json.audit-erasures.json");
-        std::fs::create_dir(&saved).unwrap();
+        let paused = &store.archives.inner.paused;
+        paused.store(true, std::sync::atomic::Ordering::Relaxed);
         store.erase_account("ada-sub", &[]).await.unwrap();
+        // A directory in the file's place: nothing more can be saved there.
+        let saved = dir.path().join("devices.json.audit-erasures.json");
+        std::fs::remove_file(&saved).unwrap();
+        std::fs::create_dir(&saved).unwrap();
+        paused.store(false, std::sync::atomic::Ordering::Relaxed);
         let start = std::time::Instant::now();
         while store.archives.inner.is_running() {
             assert!(start.elapsed().as_secs() < 30, "still running");
@@ -4475,6 +4511,81 @@ pub(crate) mod tests {
         std::fs::remove_dir(&saved).unwrap();
         store.trim_audit(0);
         archives_done(&store, "ada-sub", &[]);
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_cannot_be_queued_erases_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = with_old_log(dir.path());
+        let store = open_small(&path);
+        // The old log's tail holds only the other account's lines.
+        store.audit("ada-sub", AuditEvent::new("machine_access"));
+        let entries = store.audit_log("ada-sub", usize::MAX);
+        assert!(!entries.is_empty());
+        // A directory in the file's place: nothing can be saved there.
+        let saved = dir.path().join("devices.json.audit-erasures.json");
+        std::fs::create_dir(&saved).unwrap();
+        let emails = ["ada@example.test".to_owned()];
+        // Again too: what an earlier call left in memory is not on disk.
+        for _ in 0..2 {
+            assert!(store.begin_erase("ada-sub", &emails).await.is_err());
+            assert!(store.erase_account("ada-sub", &emails).await.is_err());
+            assert_eq!(store.audit_log("ada-sub", usize::MAX), entries);
+        }
+
+        std::fs::remove_dir(&saved).unwrap();
+        store.erase_account("ada-sub", &emails).await.unwrap();
+        assert!(store.audit_log("ada-sub", usize::MAX).is_empty());
+        archives_done(&store, "ada-sub", &emails);
+    }
+
+    #[tokio::test]
+    async fn an_erasure_under_way_keeps_its_addresses_over_restarts_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, active) = with_old_log(dir.path());
+        let saved = dir.path().join("devices.json.audit-erasures.json");
+        let raw = || std::fs::read_to_string(&saved).unwrap();
+        let emails = vec!["ada@example.test".to_owned()];
+        let store = open_small(&path);
+        store.audit("ada-sub", AuditEvent::new("machine_access"));
+        let known = store.begin_erase("ada-sub", &emails).await.unwrap();
+        assert_eq!(known, emails);
+        assert!(raw().contains("ada@example.test"));
+        drop(store);
+
+        // Nothing was erased yet, and the next call knows no address. That
+        // the files set aside are done does not end the erasure.
+        let store = open_small(&path);
+        assert!(!store.audit_log("ada-sub", 10).is_empty());
+        let known = store.begin_erase("ada-sub", &[]).await.unwrap();
+        assert_eq!(known, emails);
+        store.erase_account("ada-sub", &known).await.unwrap();
+        archives_done(&store, "ada-sub", &known);
+        drop(store);
+
+        // Nor does it that they are gone.
+        for file in journal::set_aside_files(&active).unwrap() {
+            std::fs::remove_file(file).unwrap();
+        }
+        let store = open_small(&path);
+        store.trim_audit(0);
+        let known = store.begin_erase("ada-sub", &[]).await.unwrap();
+        assert_eq!(known, emails);
+        store.erase_account("ada-sub", &known).await.unwrap();
+        store.end_erase("ada-sub").await.unwrap();
+        assert!(!raw().contains("ada"), "{}", raw());
+        let known = store.begin_erase("ada-sub", &[]).await.unwrap();
+        assert!(known.is_empty());
+    }
+
+    #[test]
+    fn saved_erasures_that_cannot_be_read_are_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let saved = dir.path().join("devices.json.audit-erasures.json");
+        std::fs::write(&saved, b"{\"erasing\":[").unwrap();
+        assert!(DeviceStore::open(path, enforcing()).is_err());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"{\"erasing\":[");
     }
 
     #[tokio::test]

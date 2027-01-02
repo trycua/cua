@@ -316,11 +316,6 @@ const PRODUCTS: &[BrowserIdentity] = {
 };
 
 impl BrowserProduct {
-    /// The identity entry for this product kind, if it is a known browser.
-    pub fn known_identity(self) -> Option<BrowserIdentity> {
-        PRODUCTS.iter().copied().find(|p| p.kind == self)
-    }
-
     /// Recognize a complete native bundle ID, desktop file ID, process image
     /// basename or app name. Arbitrary substrings and Electron shells don't count.
     pub fn identify(raw: &str) -> Option<BrowserIdentity> {
@@ -355,21 +350,28 @@ impl BrowserProduct {
 /// executables (Electron shells, unknown programs). Callers that need
 /// fail-closed semantics must treat `None` as excluded.
 ///
-/// Canonicalizes symlinks when the path exists on disk.
+/// Canonicalizes symlinks when the path exists on disk. Dangling symlinks,
+/// permission errors, and other I/O errors all return `None` (fail closed).
 pub(crate) fn from_executable(path: &std::path::Path) -> Option<BrowserIdentity> {
     use std::path::Component;
-    // Resolve symlinks so /usr/bin/google-chrome -> real path
+    // Use symlink_metadata so dangling symlinks are detected (path.exists() follows
+    // the link and returns false for dangling ones, hiding them from the check).
     let canonical;
-    let resolved = if path.exists() {
-        match std::fs::canonicalize(path) {
+    let resolved = match std::fs::symlink_metadata(path) {
+        // Path exists (real file, directory, or dangling symlink): require canonicalization.
+        // A dangling symlink makes canonicalize fail → fail closed with None.
+        Ok(_) => match std::fs::canonicalize(path) {
             Ok(c) => {
                 canonical = c;
                 &canonical as &std::path::Path
             }
-            Err(_) => path,
-        }
-    } else {
-        path
+            Err(_) => return None,
+        },
+        // Path does not exist at all: allow matching against the literal string.
+        // This is needed for cross-OS path matching in unit tests.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path,
+        // Permission error, symlink loop, or other I/O error: fail closed.
+        Err(_) => return None,
     };
     let path_str = resolved.to_string_lossy();
     let path_lower = path_str.to_ascii_lowercase();
@@ -377,22 +379,46 @@ pub(crate) fn from_executable(path: &std::path::Path) -> Option<BrowserIdentity>
     let stem = file_lower.strip_suffix(".exe").unwrap_or(file_lower);
     // For chrome/chrome.exe files, check the three nearest parent directories
     // only — using the full path causes false positives from ancestor dir names
-    // (e.g. ~/arc/google/chrome would wrongly match Arc).
+    // (e.g. ~/arc/src/build/test/chrome would wrongly match Arc without this limit).
     if stem == "chrome" {
         return BrowserProduct::chrome_distribution(&path_lower);
     }
-    // Try the file stem directly (handles most executables: brave, msedge, ...)
-    let by_stem = BrowserProduct::identify(stem);
+    // Try the file stem directly, but guard Dia: it shares its name with the
+    // unrelated GNOME Dia diagram editor on Linux. Require the "thebrowser"
+    // vendor component, matching the from_process guard. The .app bundle case
+    // is handled by the tail-4 check below.
+    let by_stem = BrowserProduct::identify(stem)
+        .filter(|b| b.kind != BrowserProduct::Dia || path_lower.contains("thebrowser"));
     if by_stem.is_some() {
         return by_stem;
     }
-    // On macOS and paths inside .app bundles, check the bundle name.
-    // E.g. /Applications/Dia.app/Contents/MacOS/Dia -> bundle stem "Dia" -> Dia browser.
-    for component in resolved.components() {
-        if let Component::Normal(name) = component {
-            if let Some(name_str) = name.to_str() {
-                if let Some(bundle_stem) = name_str.strip_suffix(".app") {
-                    if let Some(id) = BrowserProduct::identify(bundle_stem) {
+    // On macOS, check the bundle name — but only when the path's final four
+    // components are exactly <Name>.app / Contents / MacOS / <binary>.
+    // Anything shorter, or with extra components after MacOS, must not match.
+    let components: Vec<_> = resolved.components().collect();
+    let n = components.len();
+    if n >= 4 {
+        if let (
+            Component::Normal(bundle),
+            Component::Normal(contents),
+            Component::Normal(macos),
+            Component::Normal(_binary),
+        ) = (
+            &components[n - 4],
+            &components[n - 3],
+            &components[n - 2],
+            &components[n - 1],
+        ) {
+            let bundle_lower = bundle.to_str().unwrap_or("").to_ascii_lowercase();
+            let contents_ok = contents
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Contents"));
+            let macos_ok = macos
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("MacOS"));
+            if contents_ok && macos_ok {
+                if let Some(stem) = bundle_lower.strip_suffix(".app") {
+                    if let Some(id) = BrowserProduct::identify(stem) {
                         return Some(id);
                     }
                 }
@@ -458,6 +484,87 @@ mod tests {
         assert_eq!(browser.product, "helium");
         assert!(from_process("dia", &["dia"]).is_none());
         assert!(native(&["editor".into()], Some("/home/brave/editor")).is_none());
+    }
+
+    #[test]
+    fn from_executable_identifies_browsers_and_rejects_impostors() {
+        let exec = |path: &str| from_executable(std::path::Path::new(path)).map(|id| id.product);
+
+        // Known products by stem.
+        assert_eq!(exec("comet"), Some("comet")); // Other-kind Chromium derivative
+        assert_eq!(exec("orion"), Some("orion")); // Other-kind WebKit browser
+
+        // Dia browser is only recognized with .app or thebrowser context.
+        assert_eq!(
+            exec("/Applications/Dia.app/Contents/MacOS/Dia"),
+            Some("dia")
+        );
+        assert!(
+            exec("/usr/bin/dia").is_none(),
+            "/usr/bin/dia must not match Dia"
+        );
+
+        // Windows Chrome path: the user directory happens to be named "arc" but
+        // it is at depth > 3 from chrome.exe, so it must not match Arc.
+        assert_eq!(
+            exec(r"C:\Users\arc\AppData\Local\Google\Chrome\Application\chrome.exe"),
+            Some("google_chrome")
+        );
+
+        // Tail-only .app: only exact <Bundle>.app/Contents/MacOS/<binary> matches.
+        assert!(
+            exec("/tmp/Brave.app/anything/evil").is_none(),
+            "non-macOS subpath must not match"
+        );
+        assert!(
+            exec("/tmp/Brave.app/Contents/MacOS").is_none(),
+            "path that ends at MacOS (no binary component) must not match"
+        );
+        assert!(
+            exec("/tmp/Brave.app/Contents/MacOS/sub/evil").is_none(),
+            "extra component after MacOS must not match"
+        );
+        assert!(
+            exec("/tmp/Brave.app/Contents/MacOS/../evil").is_none(),
+            "path-traversal after MacOS must not match"
+        );
+
+        // Dia stem guard: only thebrowser vendor context, not a bare .app ancestor.
+        assert!(
+            exec("/tmp/foo.app/dia").is_none(),
+            "/tmp/foo.app/dia must not match Dia (no thebrowser component)"
+        );
+
+        // Unknown binary returns None.
+        assert!(exec("/usr/bin/unknown-binary-xyz").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_executable_handles_symlinks_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Real symlink: resolves to a browser binary → identified.
+        let real = dir.path().join("brave");
+        std::fs::write(&real, "").unwrap();
+        let link = dir.path().join("brave-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            from_executable(&link).map(|id| id.product),
+            Some("brave"),
+            "real symlink to brave binary must be identified"
+        );
+
+        // Dangling symlink: named "google-chrome" so the test would fail if
+        // `symlink_metadata` were reverted to `path.exists()` (the stem would
+        // match before existence is checked). Target does not exist → None.
+        let dangling = dir.path().join("google-chrome");
+        let nowhere = dir.path().join("nonexistent-target");
+        std::os::unix::fs::symlink(&nowhere, &dangling).unwrap();
+        assert!(
+            from_executable(&dangling).is_none(),
+            "dangling symlink must return None (fail closed)"
+        );
     }
 
     #[test]

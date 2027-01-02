@@ -766,12 +766,13 @@ async fn an_isolated_browser_and_its_profile_end_with_the_session() {
     );
     assert_eq!(f.os.running.load(Ordering::SeqCst), 1);
 
-    let owned = |id: &str| f.engine.pid_is_driver_isolated(id, pid);
-    assert!(owned(&run));
-    assert!(!owned("other"));
+    let target = prepared["target_id"].as_str().unwrap().to_owned();
+    let owned = |id: &str| f.engine.is_isolated_cdp(id, &target);
+    assert!(owned(&run), "launching session owns the isolated browser");
+    assert!(!owned("other"), "other session must not own it");
     crate::session::end_session(&run);
     assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
-    assert!(!owned(&run));
+    assert!(!owned(&run), "after session ends, ownership is gone");
 }
 
 #[tokio::test]

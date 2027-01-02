@@ -216,18 +216,29 @@ impl BrowserClassification {
         let generic = matches!(file, "chrome" | "chrome.exe");
         if generic {
             // Only check the three parent directory components to avoid false
-            // positives from unrelated ancestor directories (e.g. ~/arc/chrome ≠ Arc).
-            if let Some(id) = BrowserProduct::chrome_distribution(&path) {
-                return Self {
-                    engine: id.family,
-                    product_kind: id.kind,
-                    process_role: BrowserProcessRole::StandaloneConsumer,
-                };
-            }
+            // positives from distant ancestor directories (e.g.
+            // ~/arc/src/build/test/chrome must not match Arc).
+            let electron = is_electron_app_layout(executable);
+            let (product_kind, engine) = if electron {
+                (BrowserProduct::Electron, BrowserEngineFamily::Chromium)
+            } else if let Some(id) = BrowserProduct::chrome_distribution(&path) {
+                (id.kind, id.family)
+            } else {
+                (BrowserProduct::GoogleChrome, BrowserEngineFamily::Chromium)
+            };
+            use BrowserProduct::*;
+            let process_role = match product_kind {
+                _ if args.iter().any(|arg| arg.starts_with("--type=")) => {
+                    BrowserProcessRole::Helper
+                }
+                Electron => BrowserProcessRole::EmbeddedApplication,
+                Firefox | Safari | Other => BrowserProcessRole::Unknown,
+                _ => BrowserProcessRole::StandaloneConsumer,
+            };
             return Self {
-                engine: BrowserEngineFamily::Chromium,
-                product_kind: BrowserProduct::GoogleChrome,
-                process_role: BrowserProcessRole::StandaloneConsumer,
+                engine,
+                product_kind,
+                process_role,
             };
         }
         Self::of(file, is_electron_app_layout(executable), args)
@@ -323,6 +334,32 @@ mod tests {
         );
         // A folder name does not turn another program into a browser.
         assert_eq!(product("/home/me/chrome/notes"), BrowserProduct::Other);
+    }
+
+    #[test]
+    fn chrome_helper_args_are_preserved_in_of_executable() {
+        use BrowserProcessRole::*;
+        let renderer = ["--type=renderer".to_owned()];
+        let class = BrowserClassification::of_executable(
+            std::path::Path::new("/opt/google/chrome/chrome"),
+            &renderer,
+        );
+        assert_eq!(class.product_kind, BrowserProduct::GoogleChrome);
+        assert_eq!(class.process_role, Helper);
+
+        let gpu = ["--type=gpu-process".to_owned()];
+        let class = BrowserClassification::of_executable(
+            std::path::Path::new("/opt/google/chrome/chrome"),
+            &gpu,
+        );
+        assert_eq!(class.process_role, Helper);
+
+        // Without --type=, it is a standalone consumer.
+        let class = BrowserClassification::of_executable(
+            std::path::Path::new("/opt/google/chrome/chrome"),
+            &[],
+        );
+        assert_eq!(class.process_role, StandaloneConsumer);
     }
 
     #[test]

@@ -828,6 +828,25 @@ mod tests {
     }
 
     #[test]
+    fn spoofed_negative_or_giant_pid_is_not_an_isolated_prepare() {
+        // pid=-1 or pid beyond u32::MAX alongside allow_launch=true must not satisfy
+        // is_isolated_prepare; a pid always names an existing process, never a launch.
+        for pid in [-1i64, (u32::MAX as i64) + 1] {
+            let args = json!({
+                "pid": pid,
+                "allow_launch": true,
+                "profile": {"mode": "isolated_new"},
+            });
+            let cmd = BrowserCommand::decode("browser_prepare", &args, "s", "t", false)
+                .expect("decode must succeed");
+            assert!(
+                !cmd.is_isolated_prepare(),
+                "pid={pid} must not satisfy is_isolated_prepare"
+            );
+        }
+    }
+
+    #[test]
     fn only_code_that_never_ran_is_named_a_parse_error() {
         let illegal = "SyntaxError: Illegal return statement";
         let mut details = json!({"exception":{"description":illegal}});

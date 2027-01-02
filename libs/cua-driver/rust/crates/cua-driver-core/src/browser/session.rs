@@ -319,9 +319,12 @@ impl BrowserEngine {
                 && s.pid == pid
                 && s.access == EndpointAccessClass::DriverOwned
                 && !s.cdp.is_closed()
-                && s.windows
-                    .iter()
-                    .any(|w| w.window_id == window_id && w.session == session && !w.cdp.is_closed())
+                && s.windows.iter().any(|w| {
+                    w.window_id == window_id
+                        && w.session == session
+                        && w.access == EndpointAccessClass::DriverOwned
+                        && !w.cdp.is_closed()
+                })
         })
     }
 
@@ -342,19 +345,6 @@ impl BrowserEngine {
                         && w.access == EndpointAccessClass::DriverOwned
                         && !w.cdp.is_closed()
                 })
-        })
-    }
-
-    /// Pid-only isolation check used by tests.  Production code uses
-    /// `is_isolated_state` / `is_isolated_cdp` (single-lock, window-verified).
-    #[cfg(test)]
-    pub(super) fn pid_is_driver_isolated(&self, session: &str, pid: i64) -> bool {
-        let sessions = self.sessions.lock().unwrap();
-        sessions.iter().any(|s| {
-            s.owners.first().map(String::as_str) == Some(session)
-                && s.pid == pid
-                && s.access == EndpointAccessClass::DriverOwned
-                && !s.cdp.is_closed()
         })
     }
 
@@ -438,15 +428,22 @@ impl BrowserEngine {
         }
         // Track whether at least one browser is installed on disk so that a
         // zero-browsers-installed situation is not misreported as "excluded".
-        let mut found_any_installed = false;
-        let found_executable = self.platform.executables().into_iter().find(|p| {
-            if p.is_file() {
-                found_any_installed = true;
-                !excluded(p)
-            } else {
-                false
-            }
-        });
+        // Only scan when no pid-derived executable is available — the scan is
+        // unnecessary and would eagerly enumerate all paths otherwise.
+        let (found_executable, found_any_installed) = if executable.is_none() {
+            let mut found_any = false;
+            let found = self.platform.executables().into_iter().find(|p| {
+                if p.is_file() {
+                    found_any = true;
+                    !excluded(p)
+                } else {
+                    false
+                }
+            });
+            (found, found_any)
+        } else {
+            (None, false)
+        };
         let executable = executable.map(PathBuf::from).or(found_executable);
         let executable = executable.ok_or_else(|| {
             if exclusions.is_some() && found_any_installed {
@@ -1834,17 +1831,221 @@ mod tests {
         }
     }
 
-    /// isolated_browser is session-scoped: a different session on the same
-    /// transport must not inherit the first session's DriverOwned status.
+    struct NoPlatform;
+    #[async_trait::async_trait]
+    impl BrowserPlatform for NoPlatform {
+        fn executables(&self) -> Vec<std::path::PathBuf> {
+            vec![]
+        }
+        fn default_profile(&self, _: BrowserProduct) -> Option<std::path::PathBuf> {
+            None
+        }
+        async fn process(&self, _: i64) -> Option<BrowserProcess> {
+            None
+        }
+        async fn process_fingerprint(&self, _: i64) -> Option<ProcessFingerprint> {
+            None
+        }
+        async fn windows(&self, _: i64) -> Option<Vec<NativeWindow>> {
+            None
+        }
+        async fn listening_ports(&self, _: i64) -> Vec<u16> {
+            vec![]
+        }
+    }
+
+    /// Push a Window directly into a session's window list so tests can verify
+    /// is_isolated_state / is_isolated_cdp without going through bind().
+    impl BrowserEngine {
+        fn push_test_window(
+            &self,
+            owner: &str,
+            pid: i64,
+            window_id: u64,
+            access: EndpointAccessClass,
+            cdp: Arc<CdpConnection>,
+        ) -> String {
+            let id = format!("bt-test-{}", uuid::Uuid::new_v4());
+            let window = Arc::new(Window {
+                id: id.clone(),
+                session: owner.to_owned(),
+                pid,
+                window_id,
+                title: "test".into(),
+                access,
+                embedded: false,
+                cdp,
+                tabs: vec![],
+            });
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(s) = sessions.iter_mut().find(|s| s.pid == pid) {
+                s.windows.push(window);
+            }
+            id
+        }
+    }
+
+    /// is_isolated_state and is_isolated_cdp are session-scoped: a different
+    /// session on the same transport must not inherit DriverOwned status.
     #[tokio::test]
-    async fn isolated_browser_is_false_for_a_different_session() {
+    async fn isolation_checks_are_session_scoped_and_require_bound_window() {
         use crate::browser::mock_cdp::{MockCdpServer, MockReply};
 
-        struct NoPlatform;
+        let server = MockCdpServer::start(std::sync::Arc::new(|_| {
+            MockReply::ok(serde_json::json!({}))
+        }))
+        .await;
+        let cdp = std::sync::Arc::new(
+            CdpConnection::connect_within(&server.ws_url(), DIAL_TIMEOUT)
+                .await
+                .expect("connect to mock"),
+        );
+        let engine = BrowserEngine::new(std::sync::Arc::new(NoPlatform));
+
+        let caller_a = Caller {
+            session: "session-A".into(),
+            transport: Some("t1".into()),
+            existing_profiles: false,
+        };
+        engine.add(
+            &caller_a,
+            1234,
+            EndpointAccessClass::DriverOwned,
+            server.ws_url(),
+            cdp.clone(),
+            None,
+        );
+
+        // Without a bound window, both checks are false.
+        assert!(
+            !engine.is_isolated_state("session-A", 1234, 42),
+            "no window bound yet — is_isolated_state must be false"
+        );
+
+        // Bind a DriverOwned window for session-A.
+        let target = engine.push_test_window(
+            "session-A",
+            1234,
+            42,
+            EndpointAccessClass::DriverOwned,
+            cdp.clone(),
+        );
+
+        // is_isolated_state: only session-A's exact pid+window_id returns true.
+        assert!(
+            engine.is_isolated_state("session-A", 1234, 42),
+            "session-A: true"
+        );
+        assert!(
+            !engine.is_isolated_state("session-B", 1234, 42),
+            "session-B: false"
+        );
+        assert!(
+            !engine.is_isolated_state("t1", 1234, 42),
+            "transport id: false"
+        );
+        assert!(
+            !engine.is_isolated_state("session-A", -1, 42),
+            "wrong pid: false"
+        );
+        assert!(
+            !engine.is_isolated_state("session-A", (u32::MAX as i64) + 1, 42),
+            "pid beyond u32 range: false"
+        );
+        assert!(
+            !engine.is_isolated_state("session-A", 1234, 99),
+            "wrong window_id: false"
+        );
+
+        // is_isolated_cdp: only session-A's exact target returns true.
+        assert!(
+            engine.is_isolated_cdp("session-A", &target),
+            "session-A: true"
+        );
+        assert!(
+            !engine.is_isolated_cdp("session-B", &target),
+            "session-B: false"
+        );
+        assert!(
+            !engine.is_isolated_cdp("t1", &target),
+            "transport id: false"
+        );
+        assert!(
+            !engine.is_isolated_cdp("session-A", "non-existent"),
+            "unbound target: false"
+        );
+
+        // An ExistingProfileApproved window must not satisfy isolation checks.
+        let ep_target = engine.push_test_window(
+            "session-A",
+            1234,
+            99,
+            EndpointAccessClass::ExistingProfileApproved,
+            cdp.clone(),
+        );
+        assert!(
+            !engine.is_isolated_state("session-A", 1234, 99),
+            "ExistingProfile window must not satisfy is_isolated_state"
+        );
+        assert!(
+            !engine.is_isolated_cdp("session-A", &ep_target),
+            "ExistingProfile window must not satisfy is_isolated_cdp"
+        );
+
+        // After the server drops, the CDP connection closes — both checks return false.
+        drop(server);
+        // Give the WebSocket close a moment to propagate.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !engine.is_isolated_state("session-A", 1234, 42),
+            "closed CDP: false"
+        );
+        assert!(
+            !engine.is_isolated_cdp("session-A", &target),
+            "closed CDP: false"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_when_no_browser_is_installed() {
+        let engine = BrowserEngine::new(std::sync::Arc::new(NoPlatform));
+        let caller = Caller {
+            session: "s".into(),
+            transport: None,
+            existing_profiles: false,
+        };
+        let ask = Preparation {
+            pid: None,
+            window_id: None,
+            existing: None,
+            profile: Some(IsolatedProfile::IsolatedNew),
+            allow_launch: true,
+            foreground: false,
+        };
+        let err = match engine.prepare(&caller, ask, None).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected Err but prepare succeeded"),
+        };
+        assert_eq!(
+            err.code,
+            Code::BrowserRouteUnavailable,
+            "zero installed browsers must refuse with BrowserRouteUnavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_when_all_browsers_are_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let chrome_dir = dir.path().join("google").join("chrome");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        let chrome = chrome_dir.join("chrome");
+        std::fs::write(&chrome, "").unwrap();
+
+        struct OneBrowserPlatform(std::path::PathBuf);
         #[async_trait::async_trait]
-        impl BrowserPlatform for NoPlatform {
+        impl BrowserPlatform for OneBrowserPlatform {
             fn executables(&self) -> Vec<std::path::PathBuf> {
-                vec![]
+                vec![self.0.clone()]
             }
             fn default_profile(&self, _: BrowserProduct) -> Option<std::path::PathBuf> {
                 None
@@ -1863,45 +2064,38 @@ mod tests {
             }
         }
 
-        let server = MockCdpServer::start(std::sync::Arc::new(|_| {
-            MockReply::ok(serde_json::json!({}))
-        }))
-        .await;
-        let cdp = std::sync::Arc::new(
-            CdpConnection::connect_within(&server.ws_url(), DIAL_TIMEOUT)
-                .await
-                .expect("connect to mock"),
-        );
-        let engine = BrowserEngine::new(std::sync::Arc::new(NoPlatform));
-
-        // Use a real transport ("t1") shared between session-A and session-B.
-        let caller_a = Caller {
-            session: "session-A".into(),
-            transport: Some("t1".into()),
+        let engine = BrowserEngine::new(std::sync::Arc::new(OneBrowserPlatform(chrome)));
+        let caller = Caller {
+            session: "s".into(),
+            transport: None,
             existing_profiles: false,
         };
-        engine.add(
-            &caller_a,
-            1234,
-            EndpointAccessClass::DriverOwned,
-            server.ws_url(),
-            cdp,
-            None,
+        let filter = crate::CaptureFilter {
+            exclude_bundle_ids: vec!["google_chrome".into()],
+            ..Default::default()
+        };
+        let ask = Preparation {
+            pid: None,
+            window_id: None,
+            existing: None,
+            profile: Some(IsolatedProfile::IsolatedNew),
+            allow_launch: true,
+            foreground: false,
+        };
+        let err = match engine.prepare(&caller, ask, Some(&filter)).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected Err but prepare succeeded"),
+        };
+        assert_eq!(
+            err.code,
+            Code::BrowserWrongTargetRefused,
+            "all-excluded must refuse with BrowserWrongTargetRefused"
         );
-        // The owning session sees it as driver-isolated.
-        assert!(
-            engine.pid_is_driver_isolated("session-A", 1234),
-            "session-A should see its own isolated browser"
-        );
-        // A different session on the same transport does not.
-        assert!(
-            !engine.pid_is_driver_isolated("session-B", 1234),
-            "session-B must not inherit session-A's isolated browser status even on transport t1"
-        );
-        // The transport id itself must not grant isolated browser ownership.
-        assert!(
-            !engine.pid_is_driver_isolated("t1", 1234),
-            "transport id must not grant isolated browser ownership"
+        let reason = err.detail.as_ref().and_then(|d| d["reason"].as_str());
+        assert_eq!(
+            reason,
+            Some("app_excluded"),
+            "detail must name app_excluded"
         );
     }
 }

@@ -2381,7 +2381,12 @@ mod tests {
         backend.write_file_url(file).unwrap();
         let uri = url::Url::from_file_path(file).unwrap().to_string();
         assert!(uri.ends_with("/Invoice%20%2342.txt"), "{uri}");
-        assert_eq!(backend.with_x11_context(|ctx| ctx.get_files().map_err(|e| e.to_string())).unwrap(), [uri]);
+        assert_eq!(
+            backend
+                .with_x11_context(|ctx| ctx.get_files().map_err(|e| e.to_string()))
+                .unwrap(),
+            [uri]
+        );
         assert_eq!(backend.read_text().unwrap().as_deref(), Some(file));
     }
 }

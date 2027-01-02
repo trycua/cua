@@ -656,14 +656,19 @@ fn probe<T>(
                 continue;
             }
         }
-        return match reply {
-            Err(ReplyError::X11Error(e))
-                if matches!(e.error_kind, ErrorKind::Window | ErrorKind::Drawable) =>
-            {
-                Ok(None)
-            }
-            other => Ok(Some(other?)),
-        };
+        return window_reply(reply);
+    }
+}
+
+/// Only a bad window or drawable proves that the window is missing.
+pub(crate) fn window_reply<T>(reply: Result<T, ReplyError>) -> Result<Option<T>> {
+    match reply {
+        Err(ReplyError::X11Error(e))
+            if matches!(e.error_kind, ErrorKind::Window | ErrorKind::Drawable) =>
+        {
+            Ok(None)
+        }
+        other => Ok(Some(other?)),
     }
 }
 
@@ -1340,6 +1345,11 @@ mod tests {
             WindowOwnerLookup::Unavailable(_)
         ));
         assert!(!x11_frame(id.into()).unwrap_err().is::<Refusal>());
+        let target = cua_driver_core::os::WindowTarget::new(std::process::id(), id.into());
+        let error = crate::os::observe::verify(target)
+            .err()
+            .expect("unavailable display");
+        assert!(error.is(RefusalCode::FacilityUnavailable));
     }
 
     #[test]

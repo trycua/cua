@@ -110,13 +110,14 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     let (info, x11) = if wayland::is_wayland() {
         (listed_toplevel(pid, id)?, None)
     } else {
-        let x = X::open().map_err(|error| {
+        let unavailable = |error| {
             let why = format!("cannot observe the X11 window: {error}");
-            refused(pid, id, RefusalCode::WindowPidMismatch, why)
-        })?;
+            refused(pid, id, RefusalCode::FacilityUnavailable, why)
+        };
+        let x = X::open().map_err(unavailable)?;
         let xid = u32::try_from(id).map_err(|_| not_found(pid, id))?;
-        let owners = x11::OwnerResolver::new(&x.conn);
-        if owners.target_owner(x.root, xid, Some(pid)).ok().flatten() != Some(pid) {
+        let owner = x11::OwnerResolver::new(&x.conn).target_owner(x.root, xid, Some(pid));
+        if x11::window_reply(owner).map_err(unavailable)?.flatten() != Some(pid) {
             return Err(not_found(pid, id));
         }
         let (info, over, covered) = inventory(&x, pid, id);

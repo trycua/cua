@@ -36,6 +36,7 @@ pub(crate) struct Acts {
     /// Even a foreground call reaches the target from behind.
     behind: bool,
     pub(crate) refuse_release_once: std::sync::atomic::AtomicBool,
+    pub(crate) refuse_aim_once: std::sync::atomic::AtomicBool,
     pub(crate) uncertain_press: bool,
     /// The input itself fails.
     fails: bool,
@@ -1275,6 +1276,29 @@ async fn a_hold_is_owned_until_matching_up_or_session_drop() {
     assert_eq!(steps(&desk), ["down left", "up left", "down left"]);
     drop(second);
     assert_eq!(steps(&desk), ["up left"]);
+}
+#[tokio::test]
+async fn a_refused_release_still_lets_the_button_go() {
+    use std::sync::atomic::Ordering;
+    let desk = os(Acts::default());
+    let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
+    let up = json!({"pid":1,"window_id":2,"x":-50,"y":3,"hold":"up","delivery_mode":"background"});
+    for (aim_refused, delivery) in [(false, "foreground"), (true, "background")] {
+        assert!(button(&session, 2, "left", "down").await);
+        let acts = &desk.0.acts;
+        acts.refuse_aim_once.store(aim_refused, Ordering::Relaxed);
+        let mut up = up.clone();
+        up["delivery_mode"] = json!(delivery);
+        let reply = call(&session, "click", up).await;
+        assert_eq!(reply.is_error, Some(true), "{delivery}");
+        assert_eq!(steps(&desk), ["down left", "up left"], "{delivery}");
+    }
+    // Nothing is held any more, and another window's button stays down.
+    assert!(!button(&session, 2, "left", "up").await);
+    assert!(button(&session, 2, "left", "down").await);
+    desk.0.acts.refuse_aim_once.store(true, Ordering::Relaxed);
+    assert!(!button(&session, 3, "left", "up").await);
+    assert_eq!(steps(&desk), ["down left"]);
 }
 #[tokio::test]
 async fn a_failed_release_stays_owned_until_cleanup_retries_it() {

@@ -144,12 +144,23 @@ impl Native {
             None
         };
         let (at, pixel) = if target.element.is_some() {
-            (element_point(&target, &input.action)?, None)
+            let at = element_point(&target, &input.action)?;
+            // An MSAA element has no other check before its window comes forward.
+            let msaa = target
+                .element()
+                .is_some_and(|element| element.kind == SnapshotKind::Msaa);
+            if !background && msaa {
+                blocking(move || mouse::refuse_outside(hwnd, &[at])).await??;
+            }
+            (at, None)
         } else {
             let at = match admitted {
                 Some((x, y)) => bitmap_to_screen(hwnd, x, y),
                 None => self.window_point(input, hwnd)?,
             };
+            if !background {
+                blocking(move || mouse::refuse_outside(hwnd, &[at])).await??;
+            }
             (at, Some(PixelTarget::bind(&target, at)?))
         };
         Ok(Aim {

@@ -11,7 +11,7 @@ use crate::{
 use cua_driver_core::{
     action_record::EscalationKind,
     desktop_pointer::{self, WindowUnderPoint},
-    desktop_state::Window,
+    desktop_state::{spawn_blocking, Window},
     os::{PixelPoint, Refusal, RefusalCode},
     security_prompt::PromptInput,
 };
@@ -167,6 +167,46 @@ pub(super) fn refuse_unreachable(
     let bounds = windows::window_bounds_by_id(window).ok_or_else(|| windows::gone(window))?;
     let local = (x - bounds.x, y - bounds.y);
     uncovered((pid, window, &bounds), (x, y), local, cover, app_of)
+}
+
+/// Refuse points that `window`, now at `bounds`, does not hold and none of its
+/// own popups, menus, sheets or child windows shows. Foreground input there
+/// would go to whatever else is on the screen, so this runs before anything
+/// comes forward. What covers a point inside is known only after that. Blocks.
+pub(super) fn refuse_outside_window(
+    (pid, window): (i32, u32),
+    bounds: &windows::WindowBounds,
+    points: &[(f64, f64)],
+) -> Result<(), Refusal> {
+    let elsewhere = points.iter().find(|(x, y)| {
+        !windows::bounds_contain_point(bounds, *x, *y)
+            && windows::outside_own_surfaces(pid, window, *x, *y)
+    });
+    elsewhere.map_or(Ok(()), |(x, y)| {
+        let local = (x - bounds.x, y - bounds.y);
+        Err(px_frame::outside(window, local, bounds).target(pid as u32, u64::from(window)))
+    })
+}
+
+/// [`refuse_outside_window`] off the runtime.
+pub(super) async fn admit_points(
+    target: (i32, u32),
+    bounds: &windows::WindowBounds,
+    points: Vec<(f64, f64)>,
+) -> Result<(), Refusal> {
+    let bounds = bounds.clone();
+    spawn_blocking(move || refuse_outside_window(target, &bounds, &points))
+        .await
+        .map_err(Refusal::task)?
+}
+
+/// [`refuse_outside_window`] where the window is now. Blocks.
+pub(super) fn refuse_outside_now(
+    (pid, window): (i32, u32),
+    point: (f64, f64),
+) -> Result<(), Refusal> {
+    let bounds = windows::window_bounds_by_id(window).ok_or_else(|| windows::gone(window))?;
+    refuse_outside_window((pid, window), &bounds, &[point])
 }
 
 pub(super) fn app_of(window: Window) -> Option<String> {

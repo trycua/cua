@@ -326,6 +326,11 @@ impl Native {
                     "the element shows nowhere on screen",
                 )
             })?;
+            // The wheel is addressed to the exact window, so no other app gets
+            // it, but the window can have moved since the point was resolved.
+            if let Some((window, _)) = at.window {
+                cover::refuse_outside_now((pid, window), at.screen)?;
+            }
             let (delta_y, delta_x) = wheel_delta(&input.action);
             scroll_wheel_at(pid, at, delta_y, delta_x, amount)?;
             let (x, y) = at.screen;
@@ -398,6 +403,8 @@ impl Native {
             }
             // The semantic gate above does not authorize pointer delivery.
             aim.admit(input, BackgroundAction::WindowPointer).await?;
+        } else if let Some(((window, _), bounds)) = at.window.zip(bounds.as_ref()) {
+            cover::admit_points((pid, window), bounds, vec![at.screen]).await?;
         }
         Ok(Route::Wheel(at))
     }

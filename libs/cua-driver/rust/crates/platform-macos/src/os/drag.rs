@@ -128,7 +128,7 @@ impl Native {
         let act = Aimed { input, aim };
         run_input(move || {
             posted(&os, &act, |gesture, observe| {
-                drag_foreground(prompt, gesture, observe)
+                drag_foreground(prompt, gesture, observe, &|| Ok(()))
             })
         })
         .await?;
@@ -159,6 +159,8 @@ impl Native {
             // What takes the button down gets the whole gesture.
             let hit = Hit::at(input.call.prompt, (pid, wid), (x, y)).await?;
             hit.refuse_mouse((pid, wid))?;
+        } else if let [from, .., to] = waypoints[..] {
+            cover::admit_points((pid, wid), &frame.bounds, vec![from.screen, to.screen]).await?;
         }
         Ok(DragAim {
             window: wid,
@@ -260,10 +262,18 @@ impl Native {
 impl Native {
     fn real_drag(&self, front: &Guard, act: &Act) -> anyhow::Result<DeliveryOutcome> {
         let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
-        front.await_reachable(prompt, act.aim.from().screen)?;
+        let (from, to) = (act.aim.from().screen, act.aim.to().screen);
+        // The release goes to whatever is under it, so the drop point must be
+        // the window's as well. A security prompt over either keeps its refusal.
+        front.await_reachable(prompt, from)?;
+        front.await_reachable(prompt, to)?;
+        let reachable = || -> anyhow::Result<()> {
+            front.prove_reachable(from)?;
+            front.prove_reachable(to)
+        };
         front.send(|| {
             posted(self, act, |gesture, observe| {
-                drag_foreground(prompt, gesture, observe)
+                drag_foreground(prompt, gesture, observe, &reachable)
             })?;
             // Hold the front until AppKit finishes the drop: restoring the
             // previous app while the session is still open cancels it.

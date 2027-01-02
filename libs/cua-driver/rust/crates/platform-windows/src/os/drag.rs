@@ -92,6 +92,8 @@ impl Native {
             posted: true,
         };
         if !background {
+            let (path, button) = (aim.path.clone(), input.action.button.clone());
+            blocking(move || mouse::refuse_drag_outside(hwnd, &path, &button)).await??;
             return Ok(aim);
         }
         // A WinUI3 content island reads only real system-queue pointer input,

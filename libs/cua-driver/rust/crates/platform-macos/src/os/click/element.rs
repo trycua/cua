@@ -30,7 +30,7 @@ use crate::{
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
         clicked_field::{takes_text, ClickedField},
-        event_transport,
+        cover, event_transport,
         foreground::Guard,
         gate::{self, Asked},
         helper_surface::{Drawer, Hit},
@@ -645,6 +645,8 @@ impl AdmittedClick {
         click.prove().map_err(|error| click.failed(error))?;
         if self.needs_real_input() {
             front.await_reachable(click.prompt, center)?;
+        } else {
+            cover::refuse_outside_now((click.pid, click.wid), center)?;
         }
         let reachable = || front.prove_reachable(center);
         let sent = front.send(|| {
@@ -989,7 +991,13 @@ pub(super) fn select_by_click(
     let left = PointerButton::Left;
     if click.mode.is_foreground() && modified {
         let modifiers: Vec<&str> = click.modifiers.iter().map(String::as_str).collect();
-        let unchecked = || Ok(());
+        // The container's centre can lie elsewhere than the element's.
+        let target = (click.pid, click.wid);
+        cover::await_reachable(click.prompt, target, aim.screen, || {})?;
+        let reachable = || -> anyhow::Result<()> {
+            cover::refuse_unreachable(target, aim.screen)?;
+            Ok(())
+        };
         click_desktop(
             click.prompt,
             aim.screen,
@@ -997,7 +1005,7 @@ pub(super) fn select_by_click(
             1,
             &modifiers,
             true,
-            &unchecked,
+            &reachable,
         )?;
     } else {
         let delivery = PidClick::routed(click.mode.is_foreground());

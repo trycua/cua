@@ -408,8 +408,13 @@ impl<O: Os> Session<O> {
     pub(crate) async fn button(&self, input: Input<O, Click>, hold: Hold) -> Sent {
         use crate::os::{Refusal, RefusalCode};
         let invalid = |message| Refusal::new(RefusalCode::InvalidArguments, message);
+        let named = (input.pid, input.window_id, input.action.button.clone());
+        let refused = |refusal| match hold {
+            Hold::Up => Err(self.release_refused(&named, refusal)),
+            Hold::Down => Err(refusal),
+        };
         if input.desktop || input.call.delivery.is_foreground() {
-            return Err(Refusal::new(
+            return refused(Refusal::new(
                 RefusalCode::ForegroundUnavailable,
                 "A pointer hold requires a background window. Foreground input is restored after each call.",
             ));
@@ -429,7 +434,10 @@ impl<O: Os> Session<O> {
         } else {
             None
         };
-        let mut button = self.os.aim_button(input).await?;
+        let mut button = match self.os.aim_button(input).await {
+            Ok(button) => button,
+            Err(refusal) => return refused(refusal),
+        };
         // No cancellation point between sending and registering a press. A
         // concurrent end waits for our CallGuard before draining held buttons.
         crate::blocking::run_blocking_section(|| {
@@ -453,17 +461,16 @@ impl<O: Os> Session<O> {
                 sent
             } else {
                 let mut state = self.life.state.lock().unwrap();
-                let index = state
-                    .held
-                    .iter()
-                    .position(|(b, _)| {
-                        b.name == button.name
-                            && b.target == button.target
-                            && b.receiver == button.receiver
-                    })
-                    .ok_or_else(|| {
-                        invalid("No matching button is held on this target in this session.")
-                    })?;
+                let Some(index) = state.held.iter().position(|(b, _)| {
+                    b.name == button.name
+                        && b.target == button.target
+                        && b.receiver == button.receiver
+                }) else {
+                    drop(state);
+                    return refused(invalid(
+                        "No matching button is held on this target in this session.",
+                    ));
+                };
                 let held = state.held.swap_remove(index);
                 button.gesture_time = held.0.gesture_time;
                 drop(state);
@@ -473,6 +480,33 @@ impl<O: Os> Session<O> {
                 }
                 result
             }
+        })
+    }
+    /// A release that can't go where the call asks still lets go: the button
+    /// this session holds on the named window comes up where it was pressed.
+    fn release_refused(
+        &self,
+        (pid, window, name): &(u32, Option<u64>, String),
+        refusal: crate::os::Refusal,
+    ) -> crate::os::Refusal {
+        crate::blocking::run_blocking_section(|| {
+            let mut state = self.life.state.lock().unwrap();
+            let Some(index) = state.held.iter().position(|(button, _)| {
+                button.name == *name
+                    && button.target.pid.0 == *pid
+                    && window.is_none_or(|window| button.target.window.0 == window)
+            }) else {
+                return refusal;
+            };
+            let held = state.held.swap_remove(index);
+            drop(state);
+            if self.os.pointer_up(&held.0).is_ok() {
+                return refusal
+                    .effect(crate::os::Effect::Uncertain)
+                    .beside("The button was released where it was pressed.");
+            }
+            self.life.state.lock().unwrap().held.push(held);
+            refusal.beside("The button is still held.")
         })
     }
     pub fn grant(&self, g: Grant) -> Result<(), Refusal> {

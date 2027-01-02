@@ -176,7 +176,7 @@ async fn answer(
     let browser = desktop.and_then(|d| d.browser.as_ref());
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
-        if let Some(reply) = mcp_skills::handle_packed(req, id.clone()) {
+        if let Some(reply) = mcp_skills::handle(req, id.clone()) {
             return reply;
         }
     }
@@ -185,7 +185,7 @@ async fn answer(
         "resources/list" if desktop => {
             let mut resources = vec![preview::resource()];
             resources.extend(
-                mcp_skills::packed_resources()
+                mcp_skills::resources()
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -203,7 +203,7 @@ async fn answer(
                 info = json!({"supportedVersions":[mcp_wire::MODERN_PROTOCOL_VERSION]});
             }
             if desktop {
-                info["capabilities"] = mcp_wire::server_capabilities();
+                info["capabilities"] = mcp_skills::capabilities();
                 info["capabilities"]["resources"]["subscribe"] = json!(true);
                 info["instructions"] = json!(if let Some(access) = browser {
                     access.instructions()

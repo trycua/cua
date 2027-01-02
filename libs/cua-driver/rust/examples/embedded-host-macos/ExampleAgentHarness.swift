@@ -2,16 +2,14 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 // ExampleAgentHarness — minimal reference host for embedding cua-driver.
-// Mirrored verbatim in Skills/cua-driver/EMBEDDING.md ("Minimal host
-// example") — keep the two in sync.
+// Skills/cua-driver/EMBEDDING.md explains each step.
 //
 // Runs the one-grant demo sequence from EMBEDDING.md end to end:
 //   1. Requests Accessibility + Screen Recording AS THE HOST (the only
 //      prompts the user ever sees), then
 //   2. spawns an embedded cua-driver daemon plus its stdio MCP proxy and
-//      verifies attribution, takes a background screenshot,
-//      reads a background app's window state, and glides the agent-cursor
-//      overlay — with zero driver-side prompts.
+//      verifies attribution, then shows a background app with its numbered
+//      controls, with zero driver-side prompts.
 //
 // Launched via `open` (see demo.sh) the app has no terminal, so all
 // output also goes to /tmp/cua-embedded-demo.log.
@@ -122,63 +120,44 @@ _ = readMessage()
 send(["jsonrpc": "2.0", "method": "notifications/initialized"])
 log("embedded cua-driver daemon + proxy started (\(driverPath)); no driver prompt should have appeared")
 
-// 4. health_report must observe this actual parent app, and
-//    check_permissions must report host attribution and matching TCC results.
-let health = call("health_report", ["include": ["bundle_identity"]])
-let healthStructured = health["structuredContent"] as? [String: Any] ?? [:]
-let healthChecks = healthStructured["checks"] as? [[String: Any]] ?? []
-let identity = healthChecks.first { $0["name"] as? String == "bundle_identity" } ?? [:]
-let identityData = identity["data"] as? [String: Any] ?? [:]
-let hostBundleId = Bundle.main.bundleIdentifier ?? ""
-let identityOk = identity["status"] as? String == "pass" &&
-    identityData["bundle_identifier"] as? String == hostBundleId &&
-    identityData["identity_source"] as? String == "parent_application" &&
-    (identityData["parent_process_id"] as? Int) == Int(ProcessInfo.processInfo.processIdentifier)
-log("health_report: bundle_identity: \(identity["status"] ?? "?"), " +
-    "observed host: \(identityData["bundle_identifier"] ?? "?") (want: \(hostBundleId))")
-
-let perms = call("check_permissions")
-let structured = perms["structuredContent"] as? [String: Any] ?? [:]
-let source = structured["source"] as? [String: Any] ?? [:]
+// 4. macOS must charge this app, not the driver, and report the same grants.
+let status = Process()
+status.executableURL = URL(fileURLWithPath: driverPath)
+status.arguments = ["permissions", "status", "--json", "--socket", socketPath]
+status.environment = env
+let statusOutput = Pipe()
+status.standardOutput = statusOutput
+try status.run()
+let statusData = statusOutput.fileHandleForReading.readDataToEndOfFile()
+status.waitUntilExit()
+let permissions = (try? JSONSerialization.jsonObject(with: statusData)) as? [String: Any] ?? [:]
+let source = permissions["source"] as? [String: Any] ?? [:]
 let attribution = source["attribution"] as? String ?? "?"
-let permissionsMatchHost = structured["accessibility"] as? Bool == ax &&
-    structured["screen_recording"] as? Bool == sr
-log("check_permissions: attribution: \(attribution) (want: host), " +
-    "TCC matches host: \(permissionsMatchHost), " +
-    "capturable: \(structured["screen_recording_capturable"] ?? "?")")
+let hostBundleId = Bundle.main.bundleIdentifier ?? ""
+let identityOk = source["responsible_bundle_id"] as? String == hostBundleId
+let permissionsMatchHost = permissions["accessibility"] as? Bool == ax &&
+    permissions["screen_recording"] as? Bool == sr
+log("permissions status: attribution: \(attribution) (want: host), " +
+    "charged to: \(source["responsible_bundle_id"] ?? "?") (want: \(hostBundleId)), " +
+    "matches host grants: \(permissionsMatchHost)")
 
-// 5. Background AX read + window screenshot — proves both grants
-//    inherited without focusing anything. launch_app resolves pid +
-//    windows without foregrounding; get_window_state returns the AX
-//    element tree AND a screenshot of the (background) window.
-let launch = call("launch_app", ["bundle_id": "com.apple.finder"])
-let launched = launch["structuredContent"] as? [String: Any] ?? [:]
-let pid = launched["pid"] as? Int ?? 0
-let windows = launched["windows"] as? [[String: Any]] ?? []
-let windowId = windows.first?["window_id"] as? Int ?? 0
-log("launch_app(Finder): pid: \(pid), windows: \(windows.count)")
-
-// `tree_format: "elements"` asks for the structured element array; the
-// default read returns only the compact markdown tree.
-let state = call("get_window_state", ["pid": pid, "window_id": windowId, "tree_format": "elements"])
-let images = (state["content"] as? [[String: Any]] ?? [])
+// 5. Show Finder without bringing it forward: a screenshot needs Screen
+//    Recording, and numbered controls need Accessibility.
+func text(_ result: [String: Any]) -> String {
+    (result["content"] as? [[String: Any]] ?? [])
+        .compactMap { $0["text"] as? String }.joined(separator: "\n")
+}
+let launched = call("apps", ["launch": "Finder"])
+log("apps: \(text(launched))")
+let view = call("computer")
+let images = (view["content"] as? [[String: Any]] ?? [])
     .filter { $0["type"] as? String == "image" }
-let hasTree = (state["structuredContent"] as? [String: Any])?["elements"] != nil
-log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
-    "screenshot: \(images.count) image(s) (want: ≥1)")
-
-// 6. Agent-cursor glide — shows the overlay, no real-pointer move.
-log("watch the agent cursor glide now (no real-pointer move)…")
-let cursor1 = call("hover", ["x": 200, "y": 200])
-Thread.sleep(forTimeInterval: 2)
-let cursor2 = call("hover", ["x": 900, "y": 500])
-Thread.sleep(forTimeInterval: 2)
-let cursorOk = (cursor1["isError"] as? Bool) != true &&
-    (cursor2["isError"] as? Bool) != true
-log("hover: \(cursorOk ? "ok" : "FAILED")")
+let hasControls = text(view).contains("[0]")
+log("computer: controls: \(hasControls ? "ok" : "NONE"), " +
+    "screenshot: \(images.count) image(s) (want: 1)")
 
 let pass = identityOk && attribution == "host" && permissionsMatchHost &&
-    !images.isEmpty && hasTree && cursorOk
+    !images.isEmpty && hasControls
 log(pass ? "DEMO COMPLETE: PASS" : "DEMO COMPLETE: FAIL")
 driver.terminate()
 daemon.terminate()

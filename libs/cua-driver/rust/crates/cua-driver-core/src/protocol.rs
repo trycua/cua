@@ -346,46 +346,22 @@ impl ToolResult {
 pub fn initialize_result() -> Value {
     serde_json::json!({
         "protocolVersion": "2025-06-18",
-        "capabilities": crate::mcp_wire::server_capabilities(),
+        "capabilities": {"tools": {}},
         "serverInfo": { "name": "cua-driver", "version": env!("CARGO_PKG_VERSION") },
         "instructions": agent_instructions()
     })
 }
 
-/// MCP `instructions` (`InitializeResult.instructions`) sent to every
-/// connecting client. The spec frames this as a "hint... MAY be added
-/// to the system prompt" — eager, every-turn cost. We keep it under
-/// the community-recommended ~200-word ceiling and host the long-form
-/// workflow in `Skills/cua-driver/SKILL.md`.
-///
-/// Templated per-host: the accessibility-tree provider name (AX on
-/// macOS, UIA on Windows, AT-SPI on Linux) is injected so a connecting
-/// agent only sees the path that applies, not all three. Same pattern
-/// Goose uses in its `ComputerController` extension and Open
-/// Interpreter uses for its system message.
+/// MCP `instructions` for an endpoint that serves the typed tools one by one,
+/// as the Spaces daemon does. `cua-driver mcp` has its own. Clients may put
+/// this in every prompt, so it stays under about 200 words.
 fn agent_instructions() -> String {
-    // macOS needs no platform pointer: its permission line below names MACOS.md.
-    let (tree_kind, platform_skill_pointer) = if cfg!(target_os = "macos") {
-        ("AX", "")
+    let tree_kind = if cfg!(target_os = "macos") {
+        "AX"
     } else if cfg!(target_os = "windows") {
-        (
-            "UIA",
-            ", WINDOWS.md (UIA tree, UWP/ApplicationFrameHost hosting, Session 0 isolation)",
-        )
+        "UIA"
     } else {
-        (
-            "AT-SPI",
-            ", LINUX.md (X11/Wayland status, AT-SPI bus, BETA-level support)",
-        )
-    };
-
-    // macOS only: Cua Driver's own TCC prompts have one narrow, owner-gated
-    // exception to "system prompts belong to the user"; the steps and
-    // guardrails live in MACOS.md ("Install and approve permissions").
-    let permission_line = if cfg!(target_os = "macos") {
-        "\n\nmacOS: if `check_permissions` shows Accessibility or Screen Recording off, ask the user; approve Cua Driver's own prompts only if the owner explicitly authorized it (MACOS.md)."
-    } else {
-        ""
+        "AT-SPI"
     };
 
     format!(
@@ -401,9 +377,7 @@ Use `set_window_frame` and `list_windows` for geometry. Stay in the background u
 
 Chrome/Edge/Brave: `get_browser_state({{pid, window_id}})`. Follow `detail.next_call` (`browser_prepare`) if refused. Use `browser_cdp` with the returned target_id and tab_id for Page.navigate, Runtime.evaluate or Input.*.
 
-`start_session` is optional; repeat a short `session` label on every call that accepts it.{permission_line}
-
-Full guide: `skill://cua-driver/SKILL.md`{platform_skill_pointer}."#
+`start_session` is optional; repeat a short `session` label on every call that accepts it. System permission prompts belong to the user."#
     )
 }
 
@@ -492,31 +466,8 @@ mod agent_instruction_tests {
     use super::agent_instructions;
 
     #[test]
-    fn instructions_stay_short_and_point_at_the_skill_resource() {
-        let instructions = agent_instructions();
-        assert!(instructions.contains("`skill://cua-driver/SKILL.md`"));
-        assert!(instructions.split_whitespace().count() <= 200);
-    }
-
-    #[test]
-    fn macos_instructions_gate_permission_approval_on_owner_authorization() {
-        let instructions = agent_instructions();
-        let has_line = instructions.contains("Cua Driver's own prompts");
-        assert_eq!(
-            has_line,
-            cfg!(target_os = "macos"),
-            "only the macOS instructions mention TCC prompts"
-        );
-        if has_line {
-            // Keeps the narrow exception narrow: ask first, own prompts only,
-            // explicit owner authorization; MACOS.md holds the detail.
-            assert!(instructions.contains("ask the user"));
-            assert!(instructions.contains(
-                "approve Cua Driver's own prompts only if the owner explicitly authorized it"
-            ));
-            assert!(instructions.contains("(MACOS.md)"));
-            assert!(instructions.contains("`check_permissions`"));
-        }
+    fn instructions_stay_short() {
+        assert!(agent_instructions().split_whitespace().count() <= 200);
     }
 }
 

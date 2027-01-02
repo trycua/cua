@@ -517,6 +517,63 @@ mod tests {
 
     /// The host decides what the driver may do, so nothing here can. None of
     /// these may come back as an accepted flag that does nothing.
+    /// Shell words of one line, without expansion. `None` for other programs.
+    fn driver_command(line: &str) -> Option<Vec<String>> {
+        let (mut words, mut word, mut quote, mut open) = (vec![], String::new(), None, false);
+        for c in line.trim().chars() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (None, '"' | '\'') => (quote, open) = (Some(c), true),
+                (None, '#') if word.is_empty() => break,
+                (None, c) if c.is_whitespace() => {
+                    if open || !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                        open = false;
+                    }
+                }
+                (_, c) => word.push(c),
+            }
+        }
+        if open || !word.is_empty() {
+            words.push(word);
+        }
+        (words.first()? == "cua-driver").then_some(words)
+    }
+
+    #[test]
+    fn every_command_in_the_skill_pack_parses() {
+        let mut checked = 0;
+        for (name, text) in cua_driver_core::mcp_skills::embedded_files() {
+            let mut code = false;
+            for line in text.lines() {
+                if line.starts_with("```") {
+                    code = !code;
+                    continue;
+                }
+                let inline = line.split('`').skip(1).step_by(2).filter(|_| !code);
+                for command in inline.chain(code.then_some(line)) {
+                    // Placeholders such as <path>, [NAME] and {a|b} are prose.
+                    let Some(mut words) = driver_command(command) else {
+                        continue;
+                    };
+                    if words.len() < 2 || command.contains(['<', '[', '…']) {
+                        continue;
+                    }
+                    if let Err(error) = parse(words.split_off(1)) {
+                        use clap::error::ErrorKind::*;
+                        assert!(
+                            matches!(error.kind(), DisplayHelp | DisplayVersion)
+                                || !code && error.kind() == MissingRequiredArgument,
+                            "{name}: {command}\n{error}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 60, "only {checked} commands found");
+    }
+
     #[test]
     fn retired_commands_and_flags_are_unknown() {
         for line in [

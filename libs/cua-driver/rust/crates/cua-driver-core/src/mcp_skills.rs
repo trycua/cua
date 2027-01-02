@@ -51,10 +51,6 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../Skills/cua-driver/SKILL.md"),
     ),
     (
-        "VISUAL.md",
-        include_str!("../../../Skills/cua-driver/VISUAL.md"),
-    ),
-    (
         "WORKFLOW.md",
         include_str!("../../../Skills/cua-driver/WORKFLOW.md"),
     ),
@@ -128,32 +124,17 @@ fn read_frontmatter(source: &str) -> Result<Value, String> {
     Err("skill frontmatter is not terminated".into())
 }
 
-// Packed and full-registry clients use the same source files. Serve just
-// the packed portion of the browser guide on the live transport. Hash and
-// size the exact bytes each client can read.
-fn resource_text(name: &str, packed: bool) -> Option<&'static str> {
-    let text = embedded_file(name)?;
-    if packed && name == "BROWSER.md" {
-        Some(text.split_once("### CLI and legacy MCP")?.0)
-    } else {
-        Some(text)
-    }
+fn pack() -> &'static Pack {
+    static PACK: OnceLock<Pack> = OnceLock::new();
+    PACK.get_or_init(build_pack)
 }
 
-fn pack(packed: bool) -> &'static Pack {
-    static FULL: OnceLock<Pack> = OnceLock::new();
-    static PACKED: OnceLock<Pack> = OnceLock::new();
-    let cache = if packed { &PACKED } else { &FULL };
-    cache.get_or_init(|| build_pack(packed))
-}
-
-fn build_pack(packed: bool) -> Pack {
+fn build_pack() -> Pack {
     let frontmatter = parse_frontmatter(include_str!("../../../Skills/cua-driver/SKILL.md"))
         .expect("embedded canonical skill must have valid JSON-compatible frontmatter");
     let mut manifest = Vec::with_capacity(FILES.len());
     let mut resources = Vec::with_capacity(FILES.len());
-    for (name, _) in FILES {
-        let text = resource_text(name, packed).expect("embedded skill file");
+    for (name, text) in FILES {
         let uri = format!("{URI_PREFIX}{name}");
         manifest.push(json!({
             "uri": uri,
@@ -181,11 +162,7 @@ fn build_pack(packed: bool) -> Pack {
 /// The pack's `resources/list` entries, for a transport that also serves
 /// resources of its own.
 pub fn resources() -> Value {
-    json!(&pack(false).resources)
-}
-
-pub fn packed_resources() -> Value {
-    json!(&pack(true).resources)
+    json!(&pack().resources)
 }
 
 /// Capabilities shared by every MCP transport serving this pack.
@@ -212,25 +189,25 @@ fn required_uri(params: Option<&Map<String, Value>>) -> Result<&str, &'static st
         .ok_or("uri must be a string")
 }
 
-fn result(request: &Request, packed: bool) -> Result<Value, &'static str> {
+fn result(request: &Request) -> Result<Value, &'static str> {
     let params = params(request)?;
     // A complete, single-page catalog has no valid continuation cursor.
     if params.is_some_and(|params| params.contains_key("cursor")) {
         return Err("this resource catalog has no continuation cursor");
     }
     match request.method.as_str() {
-        "skills/list" => Ok(json!({"skills": [&pack(packed).entry]})),
+        "skills/list" => Ok(json!({"skills": [&pack().entry]})),
         "skills/get" => {
             if required_uri(params)? != SKILL_URI {
                 return Err("unknown skill URI");
             }
-            Ok(json!({"skill": &pack(packed).entry}))
+            Ok(json!({"skill": &pack().entry}))
         }
-        "resources/list" => Ok(json!({"resources": &pack(packed).resources})),
+        "resources/list" => Ok(json!({"resources": &pack().resources})),
         "resources/read" => {
             let uri = required_uri(params)?;
             let name = uri.strip_prefix(URI_PREFIX).ok_or("unknown resource URI")?;
-            let text = resource_text(name, packed).ok_or("unknown resource URI")?;
+            let text = embedded_file(name).ok_or("unknown resource URI")?;
             Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}))
         }
         _ => unreachable!("handle filters methods"),
@@ -239,21 +216,13 @@ fn result(request: &Request, packed: bool) -> Result<Value, &'static str> {
 
 /// Handle skill/resource methods; the transport adds version-specific envelopes.
 pub fn handle(request: &Request, id: Value) -> Option<Response> {
-    handle_for_surface(request, id, false)
-}
-
-pub fn handle_packed(request: &Request, id: Value) -> Option<Response> {
-    handle_for_surface(request, id, true)
-}
-
-fn handle_for_surface(request: &Request, id: Value, packed: bool) -> Option<Response> {
     if !matches!(
         request.method.as_str(),
         "skills/list" | "skills/get" | "resources/list" | "resources/read"
     ) {
         return None;
     }
-    Some(match result(request, packed) {
+    Some(match result(request) {
         Ok(result) => Response::ok(id, result),
         Err(message) => Response::error(id, -32602, message),
     })
@@ -348,7 +317,7 @@ mod tests {
         let source = include_str!("../../../Skills/cua-driver/SKILL.md");
         let yaml = source.split("---").nth(1).unwrap();
         let expected: Value = serde_yaml_ng::from_str(yaml).unwrap();
-        assert_eq!(pack(false).entry["frontmatter"], expected);
+        assert_eq!(pack().entry["frontmatter"], expected);
         let extended = "---\nname: cua-driver\ndescription: |\n  A multiline\n  description.\nversion: '1.2.3'\nfuture: {enabled: true, count: 7, values: [null, 1.5, text]}\n---\nbody";
         let parsed = parse_frontmatter(extended).unwrap();
         assert_eq!(parsed["description"], "A multiline\ndescription.\n");
@@ -413,25 +382,22 @@ mod tests {
     }
 
     #[test]
-    fn packed_browser_guide_slices_cleanly_at_cli_marker() {
-        let packed = resource_text("BROWSER.md", true).expect("packed BROWSER.md");
-        assert!(packed.contains("Page.navigate"));
-        assert!(packed.contains("V8"));
-        for forbidden in [
-            "browser_",
-            "get_browser_state",
-            "sleep_ms",
-            "QuickJS",
-            "\"script\"",
-        ] {
-            assert!(
-                !packed.contains(forbidden),
-                "packed BROWSER.md leaked {forbidden:?}"
-            );
+    fn the_pack_teaches_only_the_three_tools() {
+        for (name, text) in FILES {
+            for retired in [
+                "get_window_state",
+                "run_steps",
+                "element_token",
+                "browser_",
+                "--legacy-mcp",
+                "--permission-mode",
+                "capability-manifest",
+                "cua-driver call",
+                "cua-driver grant",
+            ] {
+                assert!(!text.contains(retired), "{name} still teaches {retired:?}");
+            }
         }
-        let full = resource_text("BROWSER.md", false).expect("full BROWSER.md");
-        assert!(full.contains("browser_cdp"));
-        assert!(full.contains("browser_prepare"));
     }
 
     #[test]

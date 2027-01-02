@@ -1233,6 +1233,7 @@ def test_modal_endpoint_serves_the_hardened_tools(server_env, monkeypatch):
         setattr(fake_modal, name, _Anything())
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
     monkeypatch.setitem(sys.modules, "docs_mcp_server", server_env.main)
+    monkeypatch.syspath_prepend(str(SERVER_DIR.parent))
     monkeypatch.setenv("DOCS_DB_PATH", "restored after the test")
     monkeypatch.setenv("CODE_DB_PATH", "restored after the test")
     spec = importlib.util.spec_from_file_location("modal_app", SERVER_DIR.parent / "modal_app.py")
@@ -1251,14 +1252,14 @@ def test_modal_endpoint_serves_the_hardened_tools(server_env, monkeypatch):
         lambda **kwargs: created.append(kwargs) or real_create_app(**kwargs),
     )
     app = modal_app.web()
-    assert created == [{"transport": "sse"}]
-    assert {"/sse", "/messages", "/health"} <= {route.path for route in app.routes}
+    assert created == [{"transport": "sse"}, {"transport": "streamable-http"}]
 
     # Its docs queries refresh from the volume, then run under the same limits.
     assert server_env.main.query_docs_db("SELECT COUNT(*) AS c FROM pages") == [{"c": 2}]
     assert len(refreshed) == 1
 
     with TestClient(app) as client:
-        response = client.post("/messages/", headers={"Origin": "https://evil.example"})
+        assert client.get("/health").status_code == 200
+        response = client.get("/sse", headers={"Origin": "https://evil.example"})
         assert response.status_code == 403
         assert "access-control-allow-origin" not in response.headers

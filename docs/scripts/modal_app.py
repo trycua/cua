@@ -55,8 +55,11 @@ image = (
         "sentence-transformers==5.7.0",
         "pyarrow==27.0.0",
         "fastapi>=0.100.0",
-        # The served app is docs-mcp-server/main.py, so this is its FastMCP range.
-        "fastmcp>=3.2.0,<4",
+        # The served app is docs-mcp-server/main.py, and docs_mcp_public.py relies
+        # on how these wrap errors and requests, so keep them in step with uv.lock.
+        "fastmcp==3.4.16",
+        "mcp==1.30.0",
+        "sse-starlette==3.4.8",
         "pydantic>=2.0.0",
         "pandas>=2.0.0",
         "markdown-it-py>=3.0.0",
@@ -67,6 +70,7 @@ image = (
     .add_local_file(Path(__file__).parent / "crawl_docs.py", "/root/crawl_docs.py")
     .add_local_file(Path(__file__).parent / "docs-mcp-server" / "docs_index.py", "/root/docs_index.py")
     .add_local_file(Path(__file__).parent / "docs-mcp-server" / "main.py", "/root/docs_mcp_server.py")
+    .add_local_file(Path(__file__).parent / "docs_mcp_public.py", "/root/docs_mcp_public.py")
 )
 
 # Volume mount paths
@@ -1156,11 +1160,16 @@ async def scheduled_code_index():
     cpu=1.0,
     memory=2048,
     min_containers=1,  # Keep one container warm to avoid cold start latency
+    # Rate limits and SSE sessions live in process memory, so run exactly one.
+    max_containers=1,
 )
-@modal.concurrent(max_inputs=10)
+@modal.concurrent(max_inputs=200)
 @modal.asgi_app(custom_domains=["docs-mcp.cua.ai"])
 def web():
-    """ASGI web endpoint: the hardened docs-mcp-server over this app's volumes."""
+    """ASGI web endpoint: the hardened docs-mcp-server over this app's volumes.
+
+    Anyone can call it: docs_mcp_public adds the per-client and size limits.
+    """
     import os
     import tempfile
 
@@ -1170,6 +1179,7 @@ def web():
     local_docs = Path(tempfile.mkdtemp(prefix="docs-reader-"))
     os.environ["DOCS_DB_PATH"] = str(local_docs)
     os.environ["CODE_DB_PATH"] = CODE_DB_PATH
+    import docs_mcp_public
     import docs_mcp_server
 
     def refresh_docs():
@@ -1177,8 +1187,8 @@ def web():
         copy_generation(Path(DB_PATH), local_docs)
 
     docs_mcp_server.docs_reader.refresh = refresh_docs
-    # Endpoints at /sse (GET) and /messages (POST)
-    return docs_mcp_server.create_app(transport="sse")
+    # Streamable HTTP at /mcp (POST); SSE at /sse (GET) and /messages (POST)
+    return docs_mcp_public.create_public_app(docs_mcp_server)
 
 
 # =============================================================================

@@ -1,0 +1,1140 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- /venv/bin/python
+metadata: {'Python': '3.14.10', 'Platform': 'Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44', 'Packages': {'pytest': '9.2.0', 'pluggy': '1.7.0'}, 'Plugins': {'asyncio': '1.5.0', 'json-report': '1.5.0', 'metadata': '3.1.1', 'platformdirs': '4.15.1', 'anyio': '4.16.0'}}
+rootdir: /suite
+configfile: ../dev/null
+plugins: asyncio-1.5.0, json-report-1.5.0, metadata-3.1.1, platformdirs-4.15.1, anyio-4.16.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 39 items / 24 deselected / 15 selected
+
+../suite/test_computer_use_cua_0_10_permissions.py::test_embedded_daemon_ensure_alive_restarts_only_a_dead_process FAILED [  6%]
+../suite/test_computer_use_cua_0_10_permissions.py::test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy FAILED [ 13%]
+../suite/test_computer_use_delivery_ladder.py::test_closed_session_error_classifies_mcp_connection_closed FAILED [ 20%]
+../suite/test_computer_use_delivery_ladder.py::test_call_tool_reconnects_on_mcp_connection_closed FAILED [ 26%]
+../suite/test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[list_apps] FAILED [ 33%]
+../suite/test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[click] FAILED [ 40%]
+../suite/test_computer_use_mcp_crash.py::test_mcp_application_error_is_not_a_closed_transport PASSED [ 46%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-list_windows] FAILED [ 53%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-click] FAILED [ 60%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-list_windows] FAILED [ 66%]
+../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-click] FAILED [ 73%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error0-True] FAILED [ 80%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error1-False] PASSED [ 86%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error2-False] PASSED [ 93%]
+../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error3-False] PASSED [100%]
+
+=================================== FAILURES ===================================
+________ test_embedded_daemon_ensure_alive_restarts_only_a_dead_process ________
+
+    def test_embedded_daemon_ensure_alive_restarts_only_a_dead_process():
+        """A killed/crashed private daemon is restarted so a reconnect has a socket to reach;
+        a live one is left alone."""
+        from tools.computer_use import cua_backend
+
+        daemon = cua_backend._EmbeddedCuaDaemon("cua-driver", "unrestricted")
+        daemon._process, daemon._running = Mock(), True
+        calls = []
+        with patch.object(daemon, "stop", side_effect=lambda: calls.append("stop")), \
+             patch.object(daemon, "start", side_effect=lambda: calls.append("start")):
+            daemon._process.poll.return_value = None
+>           assert daemon.ensure_alive() is False
+                   ^^^^^^^^^^^^^^^^^^^
+E           AttributeError: '_EmbeddedCuaDaemon' object has no attribute 'ensure_alive'
+
+/suite/test_computer_use_cua_0_10_permissions.py:309: AttributeError
+____ test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy ____
+
+    def test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy():
+        """The reconnect-once path must revive the private daemon before rebuilding the MCP proxy
+        that dials its socket; otherwise every reconnect dies on "no daemon listening"."""
+        import threading
+        from typing import Any, cast
+        from tools.computer_use.cua_backend_session import _CuaDriverSession
+
+        order = []
+        daemon = Mock()
+        daemon.ensure_alive.side_effect = lambda: order.append("daemon")
+        session = cast(Any, _CuaDriverSession.__new__(_CuaDriverSession))
+        session._embedded_daemon = daemon
+        session._lock = threading.Lock()
+        session._started = True
+        session._declared_session_id = None
+        session._stop_lifecycle_locked = lambda: order.append("stop")
+        session._start_lifecycle_locked = lambda: order.append("start")
+        session._recreate_session("list_windows", 5.0, "reconnect during %s")
+>       assert order == ["stop", "daemon", "start"]
+E       AssertionError: assert ['stop', 'start'] == ['stop', 'daemon', 'start']
+E
+E         At index 1 diff: 'start' != 'daemon'
+E         Right contains one more item: 'start'
+E
+E         Full diff: (-: missing in left side, +: extra in left side)
+E           [
+E               'stop',
+E         -     'daemon',
+E               'start',
+E           ]
+
+/suite/test_computer_use_cua_0_10_permissions.py:334: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  tools.computer_use.cua_backend:cua_backend_session.py:418 reconnect during list_windows
+__________ test_closed_session_error_classifies_mcp_connection_closed __________
+
+    def test_closed_session_error_classifies_mcp_connection_closed():
+        """MCPError(CONNECTION_CLOSED) — what ClientSession.call_tool raises once the stdio
+        bridge child is dead after a cua-driver daemon restart — must count as a reconnectable
+        closed session (#108215); other MCPError codes are protocol errors a reconnect
+        cannot fix and must stay unclassified."""
+        from mcp.shared.exceptions import MCPError
+        from mcp_types.jsonrpc import CONNECTION_CLOSED, INVALID_PARAMS
+
+        from tools.computer_use.cua_backend_session import _CuaDriverSession
+
+>       assert _CuaDriverSession._is_closed_session_error(
+            MCPError(code=CONNECTION_CLOSED, message="Connection closed"))
+E       AssertionError: assert False
+E        +  where False = <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640>(MCPError(-32000, 'Connection closed', None))
+E        +    where <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640> = <class 'tools.computer_use.cua_backend_session._CuaDriverSession'>._is_closed_session_error
+E        +    and   MCPError(-32000, 'Connection closed', None) = <class 'mcp.shared.exceptions.MCPError'>(code=-32000, message='Connection closed')
+
+/suite/test_computer_use_delivery_ladder.py:379: AssertionError
+______________ test_call_tool_reconnects_on_mcp_connection_closed ______________
+
+    def test_call_tool_reconnects_on_mcp_connection_closed():
+        """A daemon restart kills the cached MCP session; the next read-only call must see
+        MCPError(CONNECTION_CLOSED), recreate the session once, and replay the tool instead
+        of wedging every later call (#108215)."""
+        import asyncio
+
+        from mcp.shared.exceptions import MCPError
+        from mcp_types.jsonrpc import CONNECTION_CLOSED
+
+        from tools.computer_use.cua_backend_session import _CuaDriverSession
+
+        sess = _CuaDriverSession.__new__(_CuaDriverSession)
+        sess._started = True
+        sess._timeout_suspect = False
+        sess._declared_session_id = None
+        recreates = {"count": 0}
+
+        def fake_recreate(name, timeout, log_msg, **kw):
+            recreates["count"] += 1
+        sess._recreate_session = fake_recreate  # type: ignore[method-assign]
+
+        calls = {"n": 0}
+
+        async def fake_call(name, args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+            return {"isError": False, "data": {}, "structuredContent": {}}
+        sess._call_tool_async = fake_call  # type: ignore[method-assign]
+
+        class _Bridge:
+            def run(self, coro, timeout=None):
+                return asyncio.run(coro)
+        sess._bridge = _Bridge()
+
+>       result = sess.call_tool("get_screen_size", {})
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_delivery_ladder.py:420:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/suite/test_computer_use_delivery_ladder.py:417: in run
+    return asyncio.run(coro)
+           ^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/runners.py:205: in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/runners.py:128: in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/asyncio/base_events.py:720: in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+name = 'get_screen_size', args = {}
+
+    async def fake_call(name, args):
+        calls["n"] += 1
+        if calls["n"] == 1:
+>           raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/suite/test_computer_use_delivery_ladder.py:411: MCPError
+_____ test_mcp_crash_recovers_reads_without_replaying_mutations[list_apps] _____
+
+mcp_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf180c190>, PosixPath('/tmp/pytest-of-unknown/pytest-0/test_mcp_crash_recovers_reads_0/requests.jsonl'))
+operation = 'list_apps'
+
+    @pytest.mark.parametrize("operation", ["list_apps", "click"])
+    def test_mcp_crash_recovers_reads_without_replaying_mutations(mcp_session, operation):
+        session, journal = mcp_session
+        resets = []
+        session.set_transport_reset_callback(lambda: resets.append(True))
+        session.call_tool("start_session", {"session": "isolated-crash-test"})
+
+>       result = session.call_tool(operation, {})
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_mcp_crash.py:72:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/computer_use/cua_backend_session.py:60: in run
+    return fut.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:454: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:396: in __get_result
+    raise self._exception
+tools/computer_use/cua_backend_session.py:353: in _call_tool_async
+    return _extract_tool_result(await self._session.call_tool(name, args))
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/venv/lib/python3.14/site-packages/mcp/client/session.py:1086: in call_tool
+    result = await self.send_request(
+/venv/lib/python3.14/site-packages/mcp/client/session.py:586: in send_request
+    raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <mcp.shared.jsonrpc_dispatcher.JSONRPCDispatcher object at 0x7f1cf1a23b60>
+method = 'tools/call', params = {'name': 'list_apps', 'arguments': {}}
+opts = {'headers': {'mcp-protocol-version': '2025-11-25'}}
+_related_request_id = None
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request and await its response.
+
+        `_related_request_id` is set only by `_JSONRPCDispatchContext` so that
+        mid-handler requests route onto the inbound request's SSE stream.
+
+        Raises:
+            MCPError: Peer error response; `REQUEST_TIMEOUT` if
+                `opts["timeout"]` elapsed; `CONNECTION_CLOSED` if the
+                transport closed or the dispatcher shut down.
+            RuntimeError: Called before `run()`.
+        """
+        # Post-close sends get the same CONNECTION_CLOSED contract as in-flight waiters.
+        if self._closed:
+            raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+        if not self._running:
+            raise RuntimeError("JSONRPCDispatcher.send_raw_request called before run()")
+        opts = opts or {}
+        supplied_id = opts.get("request_id")
+        if supplied_id is not None:
+            request_id: RequestId = supplied_id
+            # The pending key gets the same coercion `_resolve_pending` applies
+            # to inbound response ids, so a supplied "7" still correlates
+            # whether the peer echoes "7" or 7. The wire id stays verbatim.
+            pending_key = coerce_request_id(request_id)
+            if pending_key in self._pending:
+                raise ValueError(f"request id {request_id!r} is already in flight")
+        else:
+            # Mint past any key a supplied id occupies: the collision error is
+            # reserved for the caller who actually chose the id.
+            request_id = self._allocate_id()
+            while request_id in self._pending:
+                request_id = self._allocate_id()
+            pending_key = request_id
+        out_params = dict(params) if params is not None else {}
+        out_meta = dict(out_params.get("_meta") or {})
+        on_progress = opts.get("on_progress")
+        if on_progress is not None:
+            # The request id doubles as the progress token, so `_pending[token]` finds `on_progress` directly.
+            out_meta["progressToken"] = request_id
+
+        # buffer=1: a close signal can arrive before the waiter parks in receive();
+        # a WouldBlock later just means the waiter already has its one outcome.
+        send, receive = anyio.create_memory_object_stream[dict[str, Any] | ErrorData](1)
+        pending = _Pending(send=send, receive=receive, on_progress=on_progress)
+        self._pending[pending_key] = pending
+
+        plan = _plan_outbound(_related_request_id, opts)
+        # Spec MUST: only previously-issued requests may be cancelled. A write
+        # interrupted by cancellation may still have delivered (a memory-stream
+        # send can hand its item to the receiver and still raise), so a started
+        # write counts as issued: the peer ignores a cancel for an id it never
+        # saw, while skipping it would leak a delivered request's handler.
+        request_write_started = False
+        timeout_armed = False
+
+        target = out_params.get("name")
+        span_name = f"MCP send {method}{f' {target}' if isinstance(target, str) else ''}"
+        # TODO(maxisbey): move the otel span + inject into an outbound
+        # middleware once that seam exists; the dispatcher should not own otel.
+        try:
+            with otel_span(
+                span_name,
+                kind=SpanKind.CLIENT,
+                attributes={"mcp.method.name": method, "jsonrpc.request.id": str(request_id)},
+            ) as span:
+                # SEP-414: inject W3C trace context.
+                inject_trace_context(out_meta)
+                if out_meta:
+                    out_params["_meta"] = out_meta
+                else:
+                    out_params.pop("_meta", None)
+                # Leave `params` unset when empty: with `exclude_unset=True` an explicit
+                # None would serialize as `"params": null`, which JSON-RPC 2.0 forbids.
+                if out_params:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method, params=out_params)
+                else:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method)
+                # Surface a pre-existing cancellation while the request provably
+                # never started; past this point a cancelled write counts as issued.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                request_write_started = True
+                with request_clock(opts.get("timeout")) as clock:
+                    try:
+                        await self._write(msg, plan.metadata)
+                    except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        # Transport tore down before run() noticed EOF; surface the documented contract.
+                        raise MCPError(code=CONNECTION_CLOSED, message="Connection closed") from None
+                    clock.start()
+                    timeout_armed = True
+                    outcome = await receive.receive()
+                if isinstance(outcome, ErrorData) and outcome is not _CLOSED_OUTCOME:
+                    code = str(outcome.code)
+                    span.set_attributes({"error.type": code, "rpc.response.status_code": code})
+                    span.set_status(StatusCode.ERROR, outcome.message)
+        except TimeoutError:
+            if not timeout_armed:
+                # The clock starts only after the write, so this TimeoutError is the
+                # transport's own bounded send() failing - a transport error, not
+                # `opts["timeout"]` elapsing. Propagate it raw (v1 kept the write
+                # outside the timeout-catching try and did the same).
+                raise
+            # Courtesy cancel (spec-recommended, new vs v1) so the peer stops work;
+            # unshielded so an outer caller cancellation can still interrupt the write.
+            if plan.cancel_on_abandon:
+                await self._final_write(
+                    partial(
+                        self._cancel_outbound,
+                        request_id,
+                        f"timed out after {opts.get('timeout')}s",
+                        _related_request_id,
+                    ),
+                    shield=False,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for timed-out request {request_id!r}",
+                )
+            raise MCPError(code=REQUEST_TIMEOUT, message=f"Request {method!r} timed out") from None
+        except anyio.get_cancelled_exc_class():
+            # Caller cancelled: bare awaits re-raise here, so the shielded helper
+            # lets the courtesy cancel go out before we propagate.
+            if plan.cancel_on_abandon and request_write_started:
+                await self._final_write(
+                    partial(self._cancel_outbound, request_id, "caller cancelled", _related_request_id),
+                    shield=True,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for caller-cancelled request {request_id!r}",
+                )
+            raise
+        finally:
+            # Remove the waiter on every path so a late response is dropped, not leaked.
+            self._pending.pop(pending_key, None)
+            send.close()
+            receive.close()
+
+        if isinstance(outcome, ErrorData):
+>           raise MCPError(code=outcome.code, message=outcome.message, data=outcome.data)
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/venv/lib/python3.14/site-packages/mcp/shared/jsonrpc_dispatcher.py:461: MCPError
+------------------------------ Captured log call -------------------------------
+WARNING  client:session.py:1133 Tool start_session not listed by server, cannot validate any structured content
+_______ test_mcp_crash_recovers_reads_without_replaying_mutations[click] _______
+
+mcp_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf19af5c0>, PosixPath('/tmp/pytest-of-unknown/pytest-0/test_mcp_crash_recovers_reads_1/requests.jsonl'))
+operation = 'click'
+
+    @pytest.mark.parametrize("operation", ["list_apps", "click"])
+    def test_mcp_crash_recovers_reads_without_replaying_mutations(mcp_session, operation):
+        session, journal = mcp_session
+        resets = []
+        session.set_transport_reset_callback(lambda: resets.append(True))
+        session.call_tool("start_session", {"session": "isolated-crash-test"})
+
+>       result = session.call_tool(operation, {})
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_mcp_crash.py:72:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/computer_use/cua_backend_session.py:60: in run
+    return fut.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:454: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:396: in __get_result
+    raise self._exception
+tools/computer_use/cua_backend_session.py:353: in _call_tool_async
+    return _extract_tool_result(await self._session.call_tool(name, args))
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/venv/lib/python3.14/site-packages/mcp/client/session.py:1086: in call_tool
+    result = await self.send_request(
+/venv/lib/python3.14/site-packages/mcp/client/session.py:586: in send_request
+    raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <mcp.shared.jsonrpc_dispatcher.JSONRPCDispatcher object at 0x7f1cf180e850>
+method = 'tools/call', params = {'name': 'click', 'arguments': {}}
+opts = {'headers': {'mcp-protocol-version': '2025-11-25'}}
+_related_request_id = None
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request and await its response.
+
+        `_related_request_id` is set only by `_JSONRPCDispatchContext` so that
+        mid-handler requests route onto the inbound request's SSE stream.
+
+        Raises:
+            MCPError: Peer error response; `REQUEST_TIMEOUT` if
+                `opts["timeout"]` elapsed; `CONNECTION_CLOSED` if the
+                transport closed or the dispatcher shut down.
+            RuntimeError: Called before `run()`.
+        """
+        # Post-close sends get the same CONNECTION_CLOSED contract as in-flight waiters.
+        if self._closed:
+            raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+        if not self._running:
+            raise RuntimeError("JSONRPCDispatcher.send_raw_request called before run()")
+        opts = opts or {}
+        supplied_id = opts.get("request_id")
+        if supplied_id is not None:
+            request_id: RequestId = supplied_id
+            # The pending key gets the same coercion `_resolve_pending` applies
+            # to inbound response ids, so a supplied "7" still correlates
+            # whether the peer echoes "7" or 7. The wire id stays verbatim.
+            pending_key = coerce_request_id(request_id)
+            if pending_key in self._pending:
+                raise ValueError(f"request id {request_id!r} is already in flight")
+        else:
+            # Mint past any key a supplied id occupies: the collision error is
+            # reserved for the caller who actually chose the id.
+            request_id = self._allocate_id()
+            while request_id in self._pending:
+                request_id = self._allocate_id()
+            pending_key = request_id
+        out_params = dict(params) if params is not None else {}
+        out_meta = dict(out_params.get("_meta") or {})
+        on_progress = opts.get("on_progress")
+        if on_progress is not None:
+            # The request id doubles as the progress token, so `_pending[token]` finds `on_progress` directly.
+            out_meta["progressToken"] = request_id
+
+        # buffer=1: a close signal can arrive before the waiter parks in receive();
+        # a WouldBlock later just means the waiter already has its one outcome.
+        send, receive = anyio.create_memory_object_stream[dict[str, Any] | ErrorData](1)
+        pending = _Pending(send=send, receive=receive, on_progress=on_progress)
+        self._pending[pending_key] = pending
+
+        plan = _plan_outbound(_related_request_id, opts)
+        # Spec MUST: only previously-issued requests may be cancelled. A write
+        # interrupted by cancellation may still have delivered (a memory-stream
+        # send can hand its item to the receiver and still raise), so a started
+        # write counts as issued: the peer ignores a cancel for an id it never
+        # saw, while skipping it would leak a delivered request's handler.
+        request_write_started = False
+        timeout_armed = False
+
+        target = out_params.get("name")
+        span_name = f"MCP send {method}{f' {target}' if isinstance(target, str) else ''}"
+        # TODO(maxisbey): move the otel span + inject into an outbound
+        # middleware once that seam exists; the dispatcher should not own otel.
+        try:
+            with otel_span(
+                span_name,
+                kind=SpanKind.CLIENT,
+                attributes={"mcp.method.name": method, "jsonrpc.request.id": str(request_id)},
+            ) as span:
+                # SEP-414: inject W3C trace context.
+                inject_trace_context(out_meta)
+                if out_meta:
+                    out_params["_meta"] = out_meta
+                else:
+                    out_params.pop("_meta", None)
+                # Leave `params` unset when empty: with `exclude_unset=True` an explicit
+                # None would serialize as `"params": null`, which JSON-RPC 2.0 forbids.
+                if out_params:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method, params=out_params)
+                else:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method)
+                # Surface a pre-existing cancellation while the request provably
+                # never started; past this point a cancelled write counts as issued.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                request_write_started = True
+                with request_clock(opts.get("timeout")) as clock:
+                    try:
+                        await self._write(msg, plan.metadata)
+                    except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        # Transport tore down before run() noticed EOF; surface the documented contract.
+                        raise MCPError(code=CONNECTION_CLOSED, message="Connection closed") from None
+                    clock.start()
+                    timeout_armed = True
+                    outcome = await receive.receive()
+                if isinstance(outcome, ErrorData) and outcome is not _CLOSED_OUTCOME:
+                    code = str(outcome.code)
+                    span.set_attributes({"error.type": code, "rpc.response.status_code": code})
+                    span.set_status(StatusCode.ERROR, outcome.message)
+        except TimeoutError:
+            if not timeout_armed:
+                # The clock starts only after the write, so this TimeoutError is the
+                # transport's own bounded send() failing - a transport error, not
+                # `opts["timeout"]` elapsing. Propagate it raw (v1 kept the write
+                # outside the timeout-catching try and did the same).
+                raise
+            # Courtesy cancel (spec-recommended, new vs v1) so the peer stops work;
+            # unshielded so an outer caller cancellation can still interrupt the write.
+            if plan.cancel_on_abandon:
+                await self._final_write(
+                    partial(
+                        self._cancel_outbound,
+                        request_id,
+                        f"timed out after {opts.get('timeout')}s",
+                        _related_request_id,
+                    ),
+                    shield=False,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for timed-out request {request_id!r}",
+                )
+            raise MCPError(code=REQUEST_TIMEOUT, message=f"Request {method!r} timed out") from None
+        except anyio.get_cancelled_exc_class():
+            # Caller cancelled: bare awaits re-raise here, so the shielded helper
+            # lets the courtesy cancel go out before we propagate.
+            if plan.cancel_on_abandon and request_write_started:
+                await self._final_write(
+                    partial(self._cancel_outbound, request_id, "caller cancelled", _related_request_id),
+                    shield=True,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for caller-cancelled request {request_id!r}",
+                )
+            raise
+        finally:
+            # Remove the waiter on every path so a late response is dropped, not leaked.
+            self._pending.pop(pending_key, None)
+            send.close()
+            receive.close()
+
+        if isinstance(outcome, ErrorData):
+>           raise MCPError(code=outcome.code, message=outcome.message, data=outcome.data)
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/venv/lib/python3.14/site-packages/mcp/shared/jsonrpc_dispatcher.py:461: MCPError
+------------------------------ Captured log call -------------------------------
+WARNING  client:session.py:1133 Tool start_session not listed by server, cannot validate any structured content
+___ test_sdk_eof_recovers_without_replaying_mutations[idle-eof-list_windows] ___
+
+memory_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf18129f0>, <test_computer_use_mcp_recovery._MemoryPeer object at 0x7f1cf19d27b0>, [])
+name = 'list_windows', eof_during_call = False
+
+    @pytest.mark.parametrize("name", ["list_windows", "click"])
+    @pytest.mark.parametrize("eof_during_call", [False, True], ids=["idle-eof", "lost-response"])
+    def test_sdk_eof_recovers_without_replaying_mutations(memory_session, name, eof_during_call):
+        session, peer, resets = memory_session
+        label = {"session": "recovery-label"}
+        session.call_tool("start_session", label)
+        if eof_during_call:
+            peer.drop_next_call = True
+        else:
+            session._bridge.run(peer.eof(session))
+
+        args = {"x": 1, "y": 1} if name == "click" else {}
+>       result = session.call_tool(name, args)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_mcp_recovery.py:120:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/computer_use/cua_backend_session.py:60: in run
+    return fut.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:454: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:396: in __get_result
+    raise self._exception
+tools/computer_use/cua_backend_session.py:353: in _call_tool_async
+    return _extract_tool_result(await self._session.call_tool(name, args))
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/venv/lib/python3.14/site-packages/mcp/client/session.py:1086: in call_tool
+    result = await self.send_request(
+/venv/lib/python3.14/site-packages/mcp/client/session.py:586: in send_request
+    raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <mcp.shared.jsonrpc_dispatcher.JSONRPCDispatcher object at 0x7f1cf184d810>
+method = 'tools/call', params = {'name': 'list_windows', 'arguments': {}}
+opts = {'headers': {'mcp-protocol-version': '2025-11-25'}}
+_related_request_id = None
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request and await its response.
+
+        `_related_request_id` is set only by `_JSONRPCDispatchContext` so that
+        mid-handler requests route onto the inbound request's SSE stream.
+
+        Raises:
+            MCPError: Peer error response; `REQUEST_TIMEOUT` if
+                `opts["timeout"]` elapsed; `CONNECTION_CLOSED` if the
+                transport closed or the dispatcher shut down.
+            RuntimeError: Called before `run()`.
+        """
+        # Post-close sends get the same CONNECTION_CLOSED contract as in-flight waiters.
+        if self._closed:
+>           raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/venv/lib/python3.14/site-packages/mcp/shared/jsonrpc_dispatcher.py:340: MCPError
+______ test_sdk_eof_recovers_without_replaying_mutations[idle-eof-click] _______
+
+memory_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf17e8160>, <test_computer_use_mcp_recovery._MemoryPeer object at 0x7f1cf19e1f90>, [])
+name = 'click', eof_during_call = False
+
+    @pytest.mark.parametrize("name", ["list_windows", "click"])
+    @pytest.mark.parametrize("eof_during_call", [False, True], ids=["idle-eof", "lost-response"])
+    def test_sdk_eof_recovers_without_replaying_mutations(memory_session, name, eof_during_call):
+        session, peer, resets = memory_session
+        label = {"session": "recovery-label"}
+        session.call_tool("start_session", label)
+        if eof_during_call:
+            peer.drop_next_call = True
+        else:
+            session._bridge.run(peer.eof(session))
+
+        args = {"x": 1, "y": 1} if name == "click" else {}
+>       result = session.call_tool(name, args)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_mcp_recovery.py:120:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/computer_use/cua_backend_session.py:60: in run
+    return fut.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:454: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:396: in __get_result
+    raise self._exception
+tools/computer_use/cua_backend_session.py:353: in _call_tool_async
+    return _extract_tool_result(await self._session.call_tool(name, args))
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/venv/lib/python3.14/site-packages/mcp/client/session.py:1086: in call_tool
+    result = await self.send_request(
+/venv/lib/python3.14/site-packages/mcp/client/session.py:586: in send_request
+    raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <mcp.shared.jsonrpc_dispatcher.JSONRPCDispatcher object at 0x7f1cf184d6e0>
+method = 'tools/call', params = {'name': 'click', 'arguments': {'x': 1, 'y': 1}}
+opts = {'headers': {'mcp-protocol-version': '2025-11-25'}}
+_related_request_id = None
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request and await its response.
+
+        `_related_request_id` is set only by `_JSONRPCDispatchContext` so that
+        mid-handler requests route onto the inbound request's SSE stream.
+
+        Raises:
+            MCPError: Peer error response; `REQUEST_TIMEOUT` if
+                `opts["timeout"]` elapsed; `CONNECTION_CLOSED` if the
+                transport closed or the dispatcher shut down.
+            RuntimeError: Called before `run()`.
+        """
+        # Post-close sends get the same CONNECTION_CLOSED contract as in-flight waiters.
+        if self._closed:
+>           raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/venv/lib/python3.14/site-packages/mcp/shared/jsonrpc_dispatcher.py:340: MCPError
+_ test_sdk_eof_recovers_without_replaying_mutations[lost-response-list_windows] _
+
+memory_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf19a6140>, <test_computer_use_mcp_recovery._MemoryPeer object at 0x7f1cf19e3750>, [])
+name = 'list_windows', eof_during_call = True
+
+    @pytest.mark.parametrize("name", ["list_windows", "click"])
+    @pytest.mark.parametrize("eof_during_call", [False, True], ids=["idle-eof", "lost-response"])
+    def test_sdk_eof_recovers_without_replaying_mutations(memory_session, name, eof_during_call):
+        session, peer, resets = memory_session
+        label = {"session": "recovery-label"}
+        session.call_tool("start_session", label)
+        if eof_during_call:
+            peer.drop_next_call = True
+        else:
+            session._bridge.run(peer.eof(session))
+
+        args = {"x": 1, "y": 1} if name == "click" else {}
+>       result = session.call_tool(name, args)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_mcp_recovery.py:120:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/computer_use/cua_backend_session.py:60: in run
+    return fut.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:454: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:396: in __get_result
+    raise self._exception
+tools/computer_use/cua_backend_session.py:353: in _call_tool_async
+    return _extract_tool_result(await self._session.call_tool(name, args))
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/venv/lib/python3.14/site-packages/mcp/client/session.py:1086: in call_tool
+    result = await self.send_request(
+/venv/lib/python3.14/site-packages/mcp/client/session.py:586: in send_request
+    raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <mcp.shared.jsonrpc_dispatcher.JSONRPCDispatcher object at 0x7f1cf1a33bf0>
+method = 'tools/call', params = {'name': 'list_windows', 'arguments': {}}
+opts = {'headers': {'mcp-protocol-version': '2025-11-25'}}
+_related_request_id = None
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request and await its response.
+
+        `_related_request_id` is set only by `_JSONRPCDispatchContext` so that
+        mid-handler requests route onto the inbound request's SSE stream.
+
+        Raises:
+            MCPError: Peer error response; `REQUEST_TIMEOUT` if
+                `opts["timeout"]` elapsed; `CONNECTION_CLOSED` if the
+                transport closed or the dispatcher shut down.
+            RuntimeError: Called before `run()`.
+        """
+        # Post-close sends get the same CONNECTION_CLOSED contract as in-flight waiters.
+        if self._closed:
+            raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+        if not self._running:
+            raise RuntimeError("JSONRPCDispatcher.send_raw_request called before run()")
+        opts = opts or {}
+        supplied_id = opts.get("request_id")
+        if supplied_id is not None:
+            request_id: RequestId = supplied_id
+            # The pending key gets the same coercion `_resolve_pending` applies
+            # to inbound response ids, so a supplied "7" still correlates
+            # whether the peer echoes "7" or 7. The wire id stays verbatim.
+            pending_key = coerce_request_id(request_id)
+            if pending_key in self._pending:
+                raise ValueError(f"request id {request_id!r} is already in flight")
+        else:
+            # Mint past any key a supplied id occupies: the collision error is
+            # reserved for the caller who actually chose the id.
+            request_id = self._allocate_id()
+            while request_id in self._pending:
+                request_id = self._allocate_id()
+            pending_key = request_id
+        out_params = dict(params) if params is not None else {}
+        out_meta = dict(out_params.get("_meta") or {})
+        on_progress = opts.get("on_progress")
+        if on_progress is not None:
+            # The request id doubles as the progress token, so `_pending[token]` finds `on_progress` directly.
+            out_meta["progressToken"] = request_id
+
+        # buffer=1: a close signal can arrive before the waiter parks in receive();
+        # a WouldBlock later just means the waiter already has its one outcome.
+        send, receive = anyio.create_memory_object_stream[dict[str, Any] | ErrorData](1)
+        pending = _Pending(send=send, receive=receive, on_progress=on_progress)
+        self._pending[pending_key] = pending
+
+        plan = _plan_outbound(_related_request_id, opts)
+        # Spec MUST: only previously-issued requests may be cancelled. A write
+        # interrupted by cancellation may still have delivered (a memory-stream
+        # send can hand its item to the receiver and still raise), so a started
+        # write counts as issued: the peer ignores a cancel for an id it never
+        # saw, while skipping it would leak a delivered request's handler.
+        request_write_started = False
+        timeout_armed = False
+
+        target = out_params.get("name")
+        span_name = f"MCP send {method}{f' {target}' if isinstance(target, str) else ''}"
+        # TODO(maxisbey): move the otel span + inject into an outbound
+        # middleware once that seam exists; the dispatcher should not own otel.
+        try:
+            with otel_span(
+                span_name,
+                kind=SpanKind.CLIENT,
+                attributes={"mcp.method.name": method, "jsonrpc.request.id": str(request_id)},
+            ) as span:
+                # SEP-414: inject W3C trace context.
+                inject_trace_context(out_meta)
+                if out_meta:
+                    out_params["_meta"] = out_meta
+                else:
+                    out_params.pop("_meta", None)
+                # Leave `params` unset when empty: with `exclude_unset=True` an explicit
+                # None would serialize as `"params": null`, which JSON-RPC 2.0 forbids.
+                if out_params:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method, params=out_params)
+                else:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method)
+                # Surface a pre-existing cancellation while the request provably
+                # never started; past this point a cancelled write counts as issued.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                request_write_started = True
+                with request_clock(opts.get("timeout")) as clock:
+                    try:
+                        await self._write(msg, plan.metadata)
+                    except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        # Transport tore down before run() noticed EOF; surface the documented contract.
+                        raise MCPError(code=CONNECTION_CLOSED, message="Connection closed") from None
+                    clock.start()
+                    timeout_armed = True
+                    outcome = await receive.receive()
+                if isinstance(outcome, ErrorData) and outcome is not _CLOSED_OUTCOME:
+                    code = str(outcome.code)
+                    span.set_attributes({"error.type": code, "rpc.response.status_code": code})
+                    span.set_status(StatusCode.ERROR, outcome.message)
+        except TimeoutError:
+            if not timeout_armed:
+                # The clock starts only after the write, so this TimeoutError is the
+                # transport's own bounded send() failing - a transport error, not
+                # `opts["timeout"]` elapsing. Propagate it raw (v1 kept the write
+                # outside the timeout-catching try and did the same).
+                raise
+            # Courtesy cancel (spec-recommended, new vs v1) so the peer stops work;
+            # unshielded so an outer caller cancellation can still interrupt the write.
+            if plan.cancel_on_abandon:
+                await self._final_write(
+                    partial(
+                        self._cancel_outbound,
+                        request_id,
+                        f"timed out after {opts.get('timeout')}s",
+                        _related_request_id,
+                    ),
+                    shield=False,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for timed-out request {request_id!r}",
+                )
+            raise MCPError(code=REQUEST_TIMEOUT, message=f"Request {method!r} timed out") from None
+        except anyio.get_cancelled_exc_class():
+            # Caller cancelled: bare awaits re-raise here, so the shielded helper
+            # lets the courtesy cancel go out before we propagate.
+            if plan.cancel_on_abandon and request_write_started:
+                await self._final_write(
+                    partial(self._cancel_outbound, request_id, "caller cancelled", _related_request_id),
+                    shield=True,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for caller-cancelled request {request_id!r}",
+                )
+            raise
+        finally:
+            # Remove the waiter on every path so a late response is dropped, not leaked.
+            self._pending.pop(pending_key, None)
+            send.close()
+            receive.close()
+
+        if isinstance(outcome, ErrorData):
+>           raise MCPError(code=outcome.code, message=outcome.message, data=outcome.data)
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/venv/lib/python3.14/site-packages/mcp/shared/jsonrpc_dispatcher.py:461: MCPError
+____ test_sdk_eof_recovers_without_replaying_mutations[lost-response-click] ____
+
+memory_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf1819a50>, <test_computer_use_mcp_recovery._MemoryPeer object at 0x7f1cf19ade00>, [])
+name = 'click', eof_during_call = True
+
+    @pytest.mark.parametrize("name", ["list_windows", "click"])
+    @pytest.mark.parametrize("eof_during_call", [False, True], ids=["idle-eof", "lost-response"])
+    def test_sdk_eof_recovers_without_replaying_mutations(memory_session, name, eof_during_call):
+        session, peer, resets = memory_session
+        label = {"session": "recovery-label"}
+        session.call_tool("start_session", label)
+        if eof_during_call:
+            peer.drop_next_call = True
+        else:
+            session._bridge.run(peer.eof(session))
+
+        args = {"x": 1, "y": 1} if name == "click" else {}
+>       result = session.call_tool(name, args)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/suite/test_computer_use_mcp_recovery.py:120:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tools/computer_use/cua_backend_session.py:483: in call_tool
+    result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tools/computer_use/cua_backend_session.py:60: in run
+    return fut.result(timeout=timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:454: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.14/concurrent/futures/_base.py:396: in __get_result
+    raise self._exception
+tools/computer_use/cua_backend_session.py:353: in _call_tool_async
+    return _extract_tool_result(await self._session.call_tool(name, args))
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/venv/lib/python3.14/site-packages/mcp/client/session.py:1086: in call_tool
+    result = await self.send_request(
+/venv/lib/python3.14/site-packages/mcp/client/session.py:586: in send_request
+    raw = await self._dispatcher.send_raw_request(method, data.get("params"), opts)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+self = <mcp.shared.jsonrpc_dispatcher.JSONRPCDispatcher object at 0x7f1cf17e87c0>
+method = 'tools/call', params = {'name': 'click', 'arguments': {'x': 1, 'y': 1}}
+opts = {'headers': {'mcp-protocol-version': '2025-11-25'}}
+_related_request_id = None
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request and await its response.
+
+        `_related_request_id` is set only by `_JSONRPCDispatchContext` so that
+        mid-handler requests route onto the inbound request's SSE stream.
+
+        Raises:
+            MCPError: Peer error response; `REQUEST_TIMEOUT` if
+                `opts["timeout"]` elapsed; `CONNECTION_CLOSED` if the
+                transport closed or the dispatcher shut down.
+            RuntimeError: Called before `run()`.
+        """
+        # Post-close sends get the same CONNECTION_CLOSED contract as in-flight waiters.
+        if self._closed:
+            raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+        if not self._running:
+            raise RuntimeError("JSONRPCDispatcher.send_raw_request called before run()")
+        opts = opts or {}
+        supplied_id = opts.get("request_id")
+        if supplied_id is not None:
+            request_id: RequestId = supplied_id
+            # The pending key gets the same coercion `_resolve_pending` applies
+            # to inbound response ids, so a supplied "7" still correlates
+            # whether the peer echoes "7" or 7. The wire id stays verbatim.
+            pending_key = coerce_request_id(request_id)
+            if pending_key in self._pending:
+                raise ValueError(f"request id {request_id!r} is already in flight")
+        else:
+            # Mint past any key a supplied id occupies: the collision error is
+            # reserved for the caller who actually chose the id.
+            request_id = self._allocate_id()
+            while request_id in self._pending:
+                request_id = self._allocate_id()
+            pending_key = request_id
+        out_params = dict(params) if params is not None else {}
+        out_meta = dict(out_params.get("_meta") or {})
+        on_progress = opts.get("on_progress")
+        if on_progress is not None:
+            # The request id doubles as the progress token, so `_pending[token]` finds `on_progress` directly.
+            out_meta["progressToken"] = request_id
+
+        # buffer=1: a close signal can arrive before the waiter parks in receive();
+        # a WouldBlock later just means the waiter already has its one outcome.
+        send, receive = anyio.create_memory_object_stream[dict[str, Any] | ErrorData](1)
+        pending = _Pending(send=send, receive=receive, on_progress=on_progress)
+        self._pending[pending_key] = pending
+
+        plan = _plan_outbound(_related_request_id, opts)
+        # Spec MUST: only previously-issued requests may be cancelled. A write
+        # interrupted by cancellation may still have delivered (a memory-stream
+        # send can hand its item to the receiver and still raise), so a started
+        # write counts as issued: the peer ignores a cancel for an id it never
+        # saw, while skipping it would leak a delivered request's handler.
+        request_write_started = False
+        timeout_armed = False
+
+        target = out_params.get("name")
+        span_name = f"MCP send {method}{f' {target}' if isinstance(target, str) else ''}"
+        # TODO(maxisbey): move the otel span + inject into an outbound
+        # middleware once that seam exists; the dispatcher should not own otel.
+        try:
+            with otel_span(
+                span_name,
+                kind=SpanKind.CLIENT,
+                attributes={"mcp.method.name": method, "jsonrpc.request.id": str(request_id)},
+            ) as span:
+                # SEP-414: inject W3C trace context.
+                inject_trace_context(out_meta)
+                if out_meta:
+                    out_params["_meta"] = out_meta
+                else:
+                    out_params.pop("_meta", None)
+                # Leave `params` unset when empty: with `exclude_unset=True` an explicit
+                # None would serialize as `"params": null`, which JSON-RPC 2.0 forbids.
+                if out_params:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method, params=out_params)
+                else:
+                    msg = JSONRPCRequest(jsonrpc="2.0", id=request_id, method=method)
+                # Surface a pre-existing cancellation while the request provably
+                # never started; past this point a cancelled write counts as issued.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                request_write_started = True
+                with request_clock(opts.get("timeout")) as clock:
+                    try:
+                        await self._write(msg, plan.metadata)
+                    except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        # Transport tore down before run() noticed EOF; surface the documented contract.
+                        raise MCPError(code=CONNECTION_CLOSED, message="Connection closed") from None
+                    clock.start()
+                    timeout_armed = True
+                    outcome = await receive.receive()
+                if isinstance(outcome, ErrorData) and outcome is not _CLOSED_OUTCOME:
+                    code = str(outcome.code)
+                    span.set_attributes({"error.type": code, "rpc.response.status_code": code})
+                    span.set_status(StatusCode.ERROR, outcome.message)
+        except TimeoutError:
+            if not timeout_armed:
+                # The clock starts only after the write, so this TimeoutError is the
+                # transport's own bounded send() failing - a transport error, not
+                # `opts["timeout"]` elapsing. Propagate it raw (v1 kept the write
+                # outside the timeout-catching try and did the same).
+                raise
+            # Courtesy cancel (spec-recommended, new vs v1) so the peer stops work;
+            # unshielded so an outer caller cancellation can still interrupt the write.
+            if plan.cancel_on_abandon:
+                await self._final_write(
+                    partial(
+                        self._cancel_outbound,
+                        request_id,
+                        f"timed out after {opts.get('timeout')}s",
+                        _related_request_id,
+                    ),
+                    shield=False,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for timed-out request {request_id!r}",
+                )
+            raise MCPError(code=REQUEST_TIMEOUT, message=f"Request {method!r} timed out") from None
+        except anyio.get_cancelled_exc_class():
+            # Caller cancelled: bare awaits re-raise here, so the shielded helper
+            # lets the courtesy cancel go out before we propagate.
+            if plan.cancel_on_abandon and request_write_started:
+                await self._final_write(
+                    partial(self._cancel_outbound, request_id, "caller cancelled", _related_request_id),
+                    shield=True,
+                    timeout=_ABANDON_WRITE_TIMEOUT,
+                    describe=f"courtesy cancel for caller-cancelled request {request_id!r}",
+                )
+            raise
+        finally:
+            # Remove the waiter on every path so a late response is dropped, not leaked.
+            self._pending.pop(pending_key, None)
+            send.close()
+            receive.close()
+
+        if isinstance(outcome, ErrorData):
+>           raise MCPError(code=outcome.code, message=outcome.message, data=outcome.data)
+E           mcp.shared.exceptions.MCPError: Connection closed
+
+/venv/lib/python3.14/site-packages/mcp/shared/jsonrpc_dispatcher.py:461: MCPError
+_________ test_only_sdk_connection_closed_enters_recovery[error0-True] _________
+
+memory_session = (<tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf19f7e50>, <test_computer_use_mcp_recovery._MemoryPeer object at 0x7f1cf19acc30>, [])
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f1cf17f55e0>
+error = MCPError(-32000, 'localized closure message', None), closed = True
+
+    @pytest.mark.parametrize("error, closed", [
+        (MCPError(CONNECTION_CLOSED, "localized closure message"), True),
+        (MCPError(-32603, "Connection closed"), False),
+        (MCPError(-32602, "Invalid parameters"), False),
+        (RuntimeError("Connection closed"), False),
+    ])
+    def test_only_sdk_connection_closed_enters_recovery(memory_session, monkeypatch, error, closed):
+        session, peer, resets = memory_session
+>       assert session._is_closed_session_error(error) is closed
+E       AssertionError: assert False is True
+E        +  where False = <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640>(MCPError(-32000, 'localized closure message', None))
+E        +    where <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640> = <tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf19f7e50>._is_closed_session_error
+
+/suite/test_computer_use_mcp_recovery.py:151: AssertionError
+=============================== warnings summary ===============================
+../suite/test_computer_use_cua_0_10_permissions.py:139
+  /suite/test_computer_use_cua_0_10_permissions.py:139: PytestUnknownMarkWarning: Unknown pytest.mark.platforms - is this a typo?  You can register custom marks to avoid this warning - for details, see https://docs.pytest.org/en/stable/how-to/mark.html
+    @pytest.mark.platforms("linux")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+--------------------------------- JSON report ----------------------------------
+report saved to: /out/results.json
+=========================== short test summary info ============================
+FAILED ../suite/test_computer_use_cua_0_10_permissions.py::test_embedded_daemon_ensure_alive_restarts_only_a_dead_process - AttributeError: '_EmbeddedCuaDaemon' object has no attribute 'ensure_alive'
+FAILED ../suite/test_computer_use_cua_0_10_permissions.py::test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy - AssertionError: assert ['stop', 'start'] == ['stop', 'daemon', 'start']
+
+  At index 1 diff: 'start' != 'daemon'
+  Right contains one more item: 'start'
+
+  Full diff: (-: missing in left side, +: extra in left side)
+    [
+        'stop',
+  -     'daemon',
+        'start',
+    ]
+FAILED ../suite/test_computer_use_delivery_ladder.py::test_closed_session_error_classifies_mcp_connection_closed - AssertionError: assert False
+ +  where False = <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640>(MCPError(-32000, 'Connection closed', None))
+ +    where <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640> = <class 'tools.computer_use.cua_backend_session._CuaDriverSession'>._is_closed_session_error
+ +    and   MCPError(-32000, 'Connection closed', None) = <class 'mcp.shared.exceptions.MCPError'>(code=-32000, message='Connection closed')
+FAILED ../suite/test_computer_use_delivery_ladder.py::test_call_tool_reconnects_on_mcp_connection_closed - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[list_apps] - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[click] - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-list_windows] - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-click] - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-list_windows] - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-click] - mcp.shared.exceptions.MCPError: Connection closed
+FAILED ../suite/test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error0-True] - AssertionError: assert False is True
+ +  where False = <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640>(MCPError(-32000, 'localized closure message', None))
+ +    where <function _CuaDriverSession._is_closed_session_error at 0x7f1cf45e5640> = <tools.computer_use.cua_backend_session._CuaDriverSession object at 0x7f1cf19f7e50>._is_closed_session_error
+============ 11 failed, 4 passed, 24 deselected, 1 warning in 1.62s ============

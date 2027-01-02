@@ -1,0 +1,45 @@
+{
+  "scope": "retrospective only; no claim of per-run image-inspect or source-clean attestation",
+  "checks": {
+    "hermes_head": {
+      "command": "git -C /REPRO_ROOT/hermes-agent rev-parse HEAD",
+      "output": "2d3650fb62ff8a76ae5e222f5ebae809c18e299f",
+      "exit_code": 0
+    },
+    "hermes_status": {
+      "command": "git -C /REPRO_ROOT/hermes-agent status --porcelain=v1 --untracked-files=all",
+      "output": "",
+      "exit_code": 0
+    },
+    "cua_head": {
+      "command": "git -C /REPRO_ROOT/worktree rev-parse HEAD",
+      "output": "35a52b1cc816f6b4f227ada223587ea7f91a4c53",
+      "exit_code": 0
+    },
+    "cua_tracked_status": {
+      "command": "git -C /REPRO_ROOT/worktree status --porcelain=v1 --untracked-files=no",
+      "output": "",
+      "exit_code": 0
+    },
+    "image_inspect": {
+      "command": "podman image inspect localhost/cua-kwin-target-helper-test-driverlib:latest --format '{{.Id}} {{json .RepoTags}}'",
+      "output": "cc3ae74c8c4ee51050faf4842899bafee7533baf3ce64e83e97fb24843062b0d [\"localhost/cua-kwin-target-helper-test-driverlib:latest\"]",
+      "exit_code": 0
+    },
+    "remaining_containers": {
+      "command": "podman ps -a --filter name=cua-followup-transport --format '{{.Names}} {{.Status}}'",
+      "output": "",
+      "exit_code": 0
+    },
+    "driver_sha256": {
+      "command": "sha256sum /REPRO_ROOT/releases/latest/unpacked/cua-driver",
+      "output": "f7f11e99f6b9a0bdae3f4485449128426229197698e772ac7801f7afbfb87632  /REPRO_ROOT/releases/latest/unpacked/cua-driver",
+      "exit_code": 0
+    },
+    "utc": {
+      "command": "date -u +%Y-%m-%dT%H:%M:%SZ",
+      "output": "2026-12-14T03:10:17Z",
+      "exit_code": 0
+    }
+  }
+}

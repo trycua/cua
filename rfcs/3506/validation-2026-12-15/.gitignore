@@ -1,0 +1,9 @@
+# Retained synthetic test logs only; do not admit arbitrary logs.
+!source-review/runs/upstream-added-base/stdout.log
+!source-review/runs/upstream-added-base/stderr.log
+!source-review/runs/upstream-added-head/stdout.log
+!source-review/runs/upstream-added-head/stderr.log
+!source-review/runs/independent-base/stdout.log
+!source-review/runs/independent-base/stderr.log
+!source-review/runs/independent-head/stdout.log
+!source-review/runs/independent-head/stderr.log

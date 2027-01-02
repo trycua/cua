@@ -1,0 +1,7 @@
+{
+  "credentials_hidden": true,
+  "network_blocked": true,
+  "source_readonly": true,
+  "home": "/out/home",
+  "gateway_not_mounted": true
+}

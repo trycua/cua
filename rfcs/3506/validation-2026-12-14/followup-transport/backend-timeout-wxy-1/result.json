@@ -1,0 +1,121 @@
+{
+  "mode": "timeout",
+  "payload": "wxy",
+  "client_scope": "actual CuaDriverBackend.call_tool + _CuaDriverSession + actual MCP SDK + actual Driver + container KWin + GTK entry; not LLM-agent loop",
+  "first_result": {
+    "data": "cua-driver MCP call type_text timed out; the action outcome is unknown and may still have taken effect on the remote screen. The session has been marked suspect and will be recreated before the next computer-use call. Take fresh state before deciding whether to act again.",
+    "images": [],
+    "image_mime_types": [],
+    "structuredContent": {
+      "ok": false,
+      "code": "timeout_outcome_unknown",
+      "message": "cua-driver MCP call type_text timed out; the action outcome is unknown and may still have taken effect on the remote screen. The session has been marked suspect and will be recreated before the next computer-use call. Take fresh state before deciding whether to act again.",
+      "operation": "type_text",
+      "next_step": "fresh_state",
+      "detail": ""
+    },
+    "isError": true
+  },
+  "elapsed_first_seconds": 2.0002718070172705,
+  "state_after_loss": {
+    "A": {
+      "text": "wxy",
+      "pid": 395,
+      "target": "A"
+    },
+    "B": {
+      "text": "",
+      "pid": 396,
+      "target": "B"
+    }
+  },
+  "mutation_sends_after_loss": 1,
+  "fresh_state": {
+    "data": "Found 2 windows:\n  window_id=3758096384 pid=396 \"Transport-B\" 500x250+417+292 app=ai.cua.transport.B\n  window_id=3758096385 pid=395 \"Transport-A\" 500x250+390+275 app=ai.cua.transport.A",
+    "images": [],
+    "image_mime_types": [],
+    "structuredContent": {
+      "windows": [
+        {
+          "app_name": "ai.cua.transport.B",
+          "bounds": {
+            "height": 250,
+            "width": 500,
+            "x": 417,
+            "y": 292
+          },
+          "height": 250,
+          "is_on_screen": true,
+          "pid": 396,
+          "title": "Transport-B",
+          "width": 500,
+          "window_id": 3758096384,
+          "x": 417,
+          "y": 292,
+          "z_index": 1
+        },
+        {
+          "app_name": "ai.cua.transport.A",
+          "bounds": {
+            "height": 250,
+            "width": 500,
+            "x": 390,
+            "y": 275
+          },
+          "height": 250,
+          "is_on_screen": true,
+          "pid": 395,
+          "title": "Transport-A",
+          "width": 500,
+          "window_id": 3758096385,
+          "x": 390,
+          "y": 275,
+          "z_index": 0
+        }
+      ]
+    },
+    "isError": false
+  },
+  "generation_after_fresh_state": 2,
+  "mutation_sends_after_reconnect": 1,
+  "deliberate_resubmission": {
+    "data": "Typed 3 character(s) (via libei).",
+    "images": [],
+    "image_mime_types": [],
+    "structuredContent": {
+      "delivery": {
+        "mode": "foreground"
+      },
+      "effect": "unverifiable",
+      "hint": "The text was delivered but not read back. Read the field before typing again, or it may be duplicated.",
+      "next_call": {
+        "arguments": {
+          "pid": 395,
+          "session": "hermes-0493a7db3137",
+          "since": "latest",
+          "window_id": 3758096385
+        },
+        "tool": "get_window_state"
+      },
+      "route": "global_input",
+      "summary": "Typed 3 character(s) (via libei)."
+    },
+    "isError": false
+  },
+  "final_state": {
+    "A": {
+      "text": "wxywxy",
+      "pid": 395,
+      "target": "A"
+    },
+    "B": {
+      "text": "",
+      "pid": 396,
+      "target": "B"
+    }
+  },
+  "mutation_sends_total": 2,
+  "automatic_mutation_replays": 0,
+  "assertions_passed": true,
+  "wire_connections": 2
+}

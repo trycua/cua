@@ -1,0 +1,14 @@
+{"time_ns": 202168181554674, "window": "B", "event": "ready", "text": ""}
+{"time_ns": 202169537291345, "window": "B", "event": "focus", "active": true, "text": ""}
+{"time_ns": 202170454310667, "window": "B", "event": "focus", "active": false, "text": ""}
+{"time_ns": 202171916676168, "window": "B", "event": "focus", "active": true, "text": ""}
+{"time_ns": 202172218534830, "window": "B", "event": "release", "key": "a", "code": 38, "modifiers": 0, "text": ""}
+{"time_ns": 202172418993378, "window": "B", "event": "press", "key": "b", "code": 56, "modifiers": 0, "text": ""}
+{"time_ns": 202172419264405, "window": "B", "event": "text_changed", "text": "b"}
+{"time_ns": 202172469054615, "window": "B", "event": "release", "key": "b", "code": 56, "modifiers": 0, "text": "b"}
+{"time_ns": 202172672632200, "window": "B", "event": "focus", "active": false, "text": "b"}
+{"time_ns": 202173226946149, "window": "B", "event": "focus", "active": true, "text": "b"}
+{"time_ns": 202173528198558, "window": "B", "event": "release", "key": "Shift_L", "code": 50, "modifiers": 1, "text": "b"}
+{"time_ns": 202173728792479, "window": "B", "event": "press", "key": "b", "code": 56, "modifiers": 0, "text": "b"}
+{"time_ns": 202173729041495, "window": "B", "event": "text_changed", "text": "bb"}
+{"time_ns": 202173778848796, "window": "B", "event": "release", "key": "b", "code": 56, "modifiers": 0, "text": "bb"}

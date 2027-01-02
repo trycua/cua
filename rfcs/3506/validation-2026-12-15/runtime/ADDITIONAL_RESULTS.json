@@ -1,0 +1,482 @@
+[
+  {
+    "run": "base-read-repeated-a-1-additional",
+    "mode": "read-repeated",
+    "payload": "a",
+    "physical_mutations": 0,
+    "wire_connections": 1,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353631064412382,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353628756676900
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353628755885108
+      }
+    },
+    "settled_ns": 353631464664471,
+    "state_after_settlement": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353628756676900
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353628755885108
+      }
+    },
+    "result_file": "rawlogs/base-read-repeated-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "interrupted-replay-safe-read",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      }
+    ],
+    "key_events": {},
+    "key_targets": {},
+    "receiver_completion_ns": null,
+    "fault_initiation_ns": 353631061242311,
+    "suppressed_reads": 1,
+    "classification": "INCONCLUSIVE"
+  },
+  {
+    "run": "base-read-terminate-a-1-additional",
+    "mode": "read-terminate",
+    "payload": "a",
+    "physical_mutations": 0,
+    "wire_connections": 1,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353631074585196,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353628757112615
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353628756646032
+      }
+    },
+    "settled_ns": 353631474786249,
+    "state_after_settlement": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353628757112615
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353628756646032
+      }
+    },
+    "result_file": "rawlogs/base-read-terminate-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "interrupted-replay-safe-read",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      }
+    ],
+    "key_events": {},
+    "key_targets": {},
+    "receiver_completion_ns": null,
+    "fault_initiation_ns": 353631070991742,
+    "classification": "FAIL"
+  },
+  {
+    "run": "base-recovery-failure-a-1-additional",
+    "mode": "recovery-failure",
+    "payload": "a",
+    "physical_mutations": 1,
+    "wire_connections": 1,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353640843361619,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353640838132385
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353637935665076
+      }
+    },
+    "settled_ns": 353641243560228,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353640838132385
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353637935665076
+      }
+    },
+    "result_file": "rawlogs/base-recovery-failure-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 2,
+      "key-released": 2
+    },
+    "key_targets": {
+      "A": 4
+    },
+    "receiver_completion_ns": 353640838111345,
+    "fault_initiation_ns": 353640839480096,
+    "classification": "INCONCLUSIVE",
+    "reason": "baseline does not attempt recovery; injected recovery failure is not reached"
+  },
+  {
+    "run": "base-unrelated-error-a-1-additional",
+    "mode": "unrelated-error",
+    "payload": "a",
+    "physical_mutations": 0,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": "permission_denied",
+    "first_caller_return_ns": 353678082624315,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353675905992057
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353675906140605
+      }
+    },
+    "settled_ns": 353678482761129,
+    "state_after_settlement": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353675905992057
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353675906140605
+      }
+    },
+    "result_file": "rawlogs/base-unrelated-error-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "unrelated-protocol-error",
+        "exception": null,
+        "code": "permission_denied"
+      },
+      {
+        "label": "read-after-unrelated-error",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {},
+    "key_targets": {},
+    "receiver_completion_ns": null,
+    "fault_initiation_ns": null,
+    "classification": "PASS"
+  },
+  {
+    "run": "head-read-repeated-a-1-additional",
+    "mode": "read-repeated",
+    "payload": "a",
+    "physical_mutations": 0,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353649653441643,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353647240840140
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353647236426552
+      }
+    },
+    "settled_ns": 353650053620846,
+    "state_after_settlement": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353647240840140
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353647236426552
+      }
+    },
+    "result_file": "rawlogs/head-read-repeated-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "interrupted-replay-safe-read",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      }
+    ],
+    "key_events": {},
+    "key_targets": {},
+    "receiver_completion_ns": null,
+    "fault_initiation_ns": 353649539852416,
+    "suppressed_reads": 2,
+    "classification": "PASS"
+  },
+  {
+    "run": "head-read-terminate-a-1-additional",
+    "mode": "read-terminate",
+    "payload": "a",
+    "physical_mutations": 0,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353640370381835,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353637937227650
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353637937250853
+      }
+    },
+    "settled_ns": 353640770577017,
+    "state_after_settlement": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353637937227650
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353637937250853
+      }
+    },
+    "result_file": "rawlogs/head-read-terminate-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "interrupted-replay-safe-read",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {},
+    "key_targets": {},
+    "receiver_completion_ns": null,
+    "fault_initiation_ns": 353640249115383,
+    "classification": "PASS"
+  },
+  {
+    "run": "head-recovery-failure-a-1-additional",
+    "mode": "recovery-failure",
+    "payload": "a",
+    "physical_mutations": 1,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "RuntimeError",
+      "module": "builtins",
+      "message": "cua-driver session setup failed: unhandled errors in a TaskGroup (1 sub-exception)"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353650504174451,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353650425753033
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353647735201099
+      }
+    },
+    "settled_ns": 353650904362941,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353650425753033
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353647735201099
+      }
+    },
+    "result_file": "rawlogs/head-recovery-failure-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "RuntimeError",
+          "module": "builtins",
+          "message": "cua-driver session setup failed: unhandled errors in a TaskGroup (1 sub-exception)"
+        },
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 2,
+      "key-released": 2
+    },
+    "key_targets": {
+      "A": 4
+    },
+    "receiver_completion_ns": 353650425734718,
+    "fault_initiation_ns": 353650445913583,
+    "classification": "FAIL",
+    "reason": "head surfaces setup RuntimeError, not structured mutation uncertainty"
+  },
+  {
+    "run": "head-unrelated-error-a-1-additional",
+    "mode": "unrelated-error",
+    "payload": "a",
+    "physical_mutations": 0,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": "permission_denied",
+    "first_caller_return_ns": 353687049971235,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353684927686832
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353684928654171
+      }
+    },
+    "settled_ns": 353687450262940,
+    "state_after_settlement": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353684927686832
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353684928654171
+      }
+    },
+    "result_file": "rawlogs/head-unrelated-error-a-1-additional/result.json",
+    "calls": [
+      {
+        "label": "unrelated-protocol-error",
+        "exception": null,
+        "code": "permission_denied"
+      },
+      {
+        "label": "read-after-unrelated-error",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {},
+    "key_targets": {},
+    "receiver_completion_ns": null,
+    "fault_initiation_ns": null,
+    "classification": "PASS"
+  }
+]

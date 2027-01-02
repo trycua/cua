@@ -1,0 +1,3 @@
+QThreadStorage: entry 1 destroyed before end of thread 0x557ba53bcdc0
+QThreadStorage: entry 0 destroyed before end of thread 0x557ba53bcdc0
+kwin 6.6.7

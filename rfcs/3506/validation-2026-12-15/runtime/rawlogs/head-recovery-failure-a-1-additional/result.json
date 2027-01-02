@@ -1,0 +1,60 @@
+{
+  "mode": "recovery-failure",
+  "payload": "a",
+  "settlement_seconds": 0.4,
+  "scope": "Actual generic CuaDriverBackend.call_tool/session/bridge/MCP/Driver/KWin/GTK, not full agent loop",
+  "calls": [
+    {
+      "label": "initial-user-submission",
+      "tool": "type_text",
+      "args": {
+        "pid": 395,
+        "window_id": 3758096384,
+        "text": "a",
+        "delivery_mode": "foreground"
+      },
+      "start_ns": 353649940456834,
+      "exception": {
+        "type": "RuntimeError",
+        "module": "builtins",
+        "message": "cua-driver session setup failed: unhandled errors in a TaskGroup (1 sub-exception)"
+      },
+      "return_ns": 353650504174451,
+      "state_at_return": {
+        "A": {
+          "text": "a",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353650425753033
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353647735201099
+        }
+      },
+      "settled_ns": 353650904362941,
+      "state_after_settlement": {
+        "A": {
+          "text": "a",
+          "pid": 395,
+          "target": "A",
+          "monotonic_ns": 353650425753033
+        },
+        "B": {
+          "text": "",
+          "pid": 396,
+          "target": "B",
+          "monotonic_ns": 353647735201099
+        }
+      }
+    }
+  ],
+  "mutation_sends_before_read": 1,
+  "mutation_sends_total": 1,
+  "automatic_mutation_replays": 0,
+  "generation_final": 1,
+  "observation_assertions_passed": true,
+  "finished_ns": 353650911920932
+}

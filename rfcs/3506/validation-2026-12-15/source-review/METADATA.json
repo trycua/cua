@@ -1,0 +1,26 @@
+{
+  "retrieved_at_utc": "2026-12-15T20:55:57.424744+00:00",
+  "head": "c917a87fe6d8b11ef2678f9c83775747990e0d3d",
+  "base": "4c286ae7a0dcb86e70a7ad8c23c0f05c89e33ec3",
+  "state": "open",
+  "merged": false,
+  "model": "gpt-6.1-sol",
+  "provider": "openai-codex",
+  "reasoning_effort": "unavailable",
+  "historical_commit": "0759abe48ec1352a18e2a78f0970b498de452572",
+  "original_artifacts_available": false,
+  "source_files": {
+    "base/tools/computer_use/cua_backend_session.py": "b3495813077ca629ff7a8cb391aa4f7160c693f5ed11a342ca1ea6cc7da422de",
+    "base/tools/computer_use/cua_backend_daemon.py": "d92707b763a800f2b819bf958e1851effc0a001f56eaa34c30e68d3127d6d07f",
+    "base/tools/computer_use/cua_backend.py": "bde2c22844a2b0eb9fead77c86e48110eba2a52780901c02ff07ae4ff6684656",
+    "base/pyproject.toml": "a6d0b40bfab34227934430c797eded0883d343b3891123375e9067edae1792d6",
+    "base/uv.lock": "bd27ac91236fa57f9eeffea8d4a324f3ca7f9b218525d74bec14a67fc1163887",
+    "head/tools/computer_use/cua_backend_session.py": "35a0e47831b4ab7390ae5c46caeee2dd21b6af75eed461110d2e25351f834b9a",
+    "head/tools/computer_use/cua_backend_daemon.py": "d5cd8733b30efeda2fc8031b16464820eeefcc28c4885a2946b4c6ff3366e9c4",
+    "head/tools/computer_use/cua_backend.py": "bde2c22844a2b0eb9fead77c86e48110eba2a52780901c02ff07ae4ff6684656",
+    "head/pyproject.toml": "a6d0b40bfab34227934430c797eded0883d343b3891123375e9067edae1792d6",
+    "head/uv.lock": "bd27ac91236fa57f9eeffea8d4a324f3ca7f9b218525d74bec14a67fc1163887"
+  },
+  "base_git_status": "",
+  "head_git_status": ""
+}

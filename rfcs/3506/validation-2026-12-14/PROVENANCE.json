@@ -1,0 +1,1195 @@
+{
+  "policy": "Original/published hashes separate. Local roots/dependency/home paths redacted. Launchers require explicit inputs and validate run names. Other bytes preserved; complete originals retained locally.",
+  "files": [
+    {
+      "source": "followup-release/gate_support.py",
+      "source_sha256": "8ac42d972ff28af70e3aabfcd03714df36f5f1cd5a6d40bea4a0a26a261e4da3",
+      "published": "followup-release/gate_support.py",
+      "published_sha256": "851753bfd2d3dd2ad68ae404c7017f0cb9fdfa5f852e78e24639cf458ac81e5b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/session.sh",
+      "source_sha256": "8c37cc60627b28342a6a5dfeea8b8ba8d8af831cd398f09eae59009fe6f5fcfb",
+      "published": "followup-release/session.sh",
+      "published_sha256": "8c37cc60627b28342a6a5dfeea8b8ba8d8af831cd398f09eae59009fe6f5fcfb",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/receiver.py",
+      "source_sha256": "fe79a73616c455ca2d91a052ba00e5747db13accdb50ed76dbaed0371eccdee3",
+      "published": "followup-release/receiver.py",
+      "published_sha256": "fe79a73616c455ca2d91a052ba00e5747db13accdb50ed76dbaed0371eccdee3",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/regression.py",
+      "source_sha256": "28c4beb634b91f419089ec8e9ca4f5193e175880e2cbff43a903af110a0f398a",
+      "published": "followup-release/regression.py",
+      "published_sha256": "28c4beb634b91f419089ec8e9ca4f5193e175880e2cbff43a903af110a0f398a",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run.sh",
+      "source_sha256": "343443a924242d8c9881c4283bbaf5c5adb01c5c3e255085b2347dad9b0f921d",
+      "published": "followup-release/run.sh",
+      "published_sha256": "4173969ffbb31992f5eda68a0528501a277c37d8e8928f8995a17c169cbe6f8f",
+      "transformation": "portable root/dependency inputs and launcher argument validation"
+    },
+    {
+      "source": "followup-release/analyze.py",
+      "source_sha256": "4921bef59d716cb76adc842b33454cb2123f8ed254c1887a54f06e6d48a7f281",
+      "published": "followup-release/analyze.py",
+      "published_sha256": "4921bef59d716cb76adc842b33454cb2123f8ed254c1887a54f06e6d48a7f281",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/summary.json",
+      "source_sha256": "23fe40cc628f4a5b4db686659f6a48ec5d7369aec44041303ea2c26ae608b2e6",
+      "published": "followup-release/summary.json",
+      "published_sha256": "23fe40cc628f4a5b4db686659f6a48ec5d7369aec44041303ea2c26ae608b2e6",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/SHA256SUMS.txt",
+      "source_sha256": "cb05b883a599b3a3f6ec900178d5d749a34ad1e4d9483ccee333d52af489bfa7",
+      "published": "followup-release/SHA256SUMS.txt",
+      "published_sha256": "cb05b883a599b3a3f6ec900178d5d749a34ad1e4d9483ccee333d52af489bfa7",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-1/A.jsonl",
+      "source_sha256": "42601d83afd7f4297b1f63f614f28eb8d190ce22a4d1398ad7fc4fd8e2c82d87",
+      "published": "followup-release/run-1/A.jsonl",
+      "published_sha256": "42601d83afd7f4297b1f63f614f28eb8d190ce22a4d1398ad7fc4fd8e2c82d87",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-1/B.jsonl",
+      "source_sha256": "4e49df3b44b929f4a21f2e15a129f03d3cc58e86202fd68163c8ec838465a2ec",
+      "published": "followup-release/run-1/B.jsonl",
+      "published_sha256": "4e49df3b44b929f4a21f2e15a129f03d3cc58e86202fd68163c8ec838465a2ec",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-1/results.jsonl",
+      "source_sha256": "25218e128aadfe21d906c6bea0c804888e06410ac1ae5a81dd5b206452ca0047",
+      "published": "followup-release/run-1/results.jsonl",
+      "published_sha256": "25218e128aadfe21d906c6bea0c804888e06410ac1ae5a81dd5b206452ca0047",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-1/binary.sha256",
+      "source_sha256": "e6a61f0e0628e9c59b826c079249c7072d92a4482ddcf2694cfa9382ed2116b3",
+      "published": "followup-release/run-1/binary.sha256",
+      "published_sha256": "d34d8995143ca1f8df29aa8dc6196ead8bd196dad7c7147dbdb18f7afcfff17d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-1/source-head.txt",
+      "source_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "published": "followup-release/run-1/source-head.txt",
+      "published_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-2/A.jsonl",
+      "source_sha256": "aaf9cfc1067e4412cc08fb9d2647f4c20916d8d7b99096d1688f38508ae78c85",
+      "published": "followup-release/run-2/A.jsonl",
+      "published_sha256": "aaf9cfc1067e4412cc08fb9d2647f4c20916d8d7b99096d1688f38508ae78c85",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-2/B.jsonl",
+      "source_sha256": "0cc2775c72a98d37adda335d2c6360d97399bc4a0ab8e0c684cb04ae2c649f26",
+      "published": "followup-release/run-2/B.jsonl",
+      "published_sha256": "0cc2775c72a98d37adda335d2c6360d97399bc4a0ab8e0c684cb04ae2c649f26",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-2/results.jsonl",
+      "source_sha256": "946676b4d5466bbb02993ded11e877f5b6899a1f2523e39bb567f05e00752897",
+      "published": "followup-release/run-2/results.jsonl",
+      "published_sha256": "946676b4d5466bbb02993ded11e877f5b6899a1f2523e39bb567f05e00752897",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-2/binary.sha256",
+      "source_sha256": "e6a61f0e0628e9c59b826c079249c7072d92a4482ddcf2694cfa9382ed2116b3",
+      "published": "followup-release/run-2/binary.sha256",
+      "published_sha256": "d34d8995143ca1f8df29aa8dc6196ead8bd196dad7c7147dbdb18f7afcfff17d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-2/source-head.txt",
+      "source_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "published": "followup-release/run-2/source-head.txt",
+      "published_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-3/A.jsonl",
+      "source_sha256": "310584388e5b3c00b33ee0f1c2574c116e15cd3f1230bceafcc48ccfac46e872",
+      "published": "followup-release/run-3/A.jsonl",
+      "published_sha256": "310584388e5b3c00b33ee0f1c2574c116e15cd3f1230bceafcc48ccfac46e872",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-3/B.jsonl",
+      "source_sha256": "51aaafc75cdc16a23435ace01b07b861964a562f34f35355eab3ebc024f3e123",
+      "published": "followup-release/run-3/B.jsonl",
+      "published_sha256": "51aaafc75cdc16a23435ace01b07b861964a562f34f35355eab3ebc024f3e123",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-3/results.jsonl",
+      "source_sha256": "ca10d91d3b3df22406f6aa75ee458c5083f18c19b2b144298a70f63e74a2fda9",
+      "published": "followup-release/run-3/results.jsonl",
+      "published_sha256": "ca10d91d3b3df22406f6aa75ee458c5083f18c19b2b144298a70f63e74a2fda9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-3/binary.sha256",
+      "source_sha256": "e6a61f0e0628e9c59b826c079249c7072d92a4482ddcf2694cfa9382ed2116b3",
+      "published": "followup-release/run-3/binary.sha256",
+      "published_sha256": "d34d8995143ca1f8df29aa8dc6196ead8bd196dad7c7147dbdb18f7afcfff17d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-3/source-head.txt",
+      "source_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "published": "followup-release/run-3/source-head.txt",
+      "published_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-4/A.jsonl",
+      "source_sha256": "203a895494660cd9cdd55aada470b0da1d779ec181939bfba46b5e6f987eebc3",
+      "published": "followup-release/run-4/A.jsonl",
+      "published_sha256": "203a895494660cd9cdd55aada470b0da1d779ec181939bfba46b5e6f987eebc3",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-4/B.jsonl",
+      "source_sha256": "4b65b9c81f2c7a10a3fff6cd6532e874dc0db7868de03e77e891a5f61fdd6ece",
+      "published": "followup-release/run-4/B.jsonl",
+      "published_sha256": "4b65b9c81f2c7a10a3fff6cd6532e874dc0db7868de03e77e891a5f61fdd6ece",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-4/results.jsonl",
+      "source_sha256": "6bf077f173690e8ae9a4e3518bca137bc8484449453da10d124eedd6d0bfc27a",
+      "published": "followup-release/run-4/results.jsonl",
+      "published_sha256": "6bf077f173690e8ae9a4e3518bca137bc8484449453da10d124eedd6d0bfc27a",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-4/binary.sha256",
+      "source_sha256": "e6a61f0e0628e9c59b826c079249c7072d92a4482ddcf2694cfa9382ed2116b3",
+      "published": "followup-release/run-4/binary.sha256",
+      "published_sha256": "d34d8995143ca1f8df29aa8dc6196ead8bd196dad7c7147dbdb18f7afcfff17d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-4/source-head.txt",
+      "source_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "published": "followup-release/run-4/source-head.txt",
+      "published_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-5/A.jsonl",
+      "source_sha256": "38457f8390bbbbddef6b053dbe27ee1b849a1fb0b320e9523e36ebdbb98a7cc0",
+      "published": "followup-release/run-5/A.jsonl",
+      "published_sha256": "38457f8390bbbbddef6b053dbe27ee1b849a1fb0b320e9523e36ebdbb98a7cc0",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-5/B.jsonl",
+      "source_sha256": "fc36a28441ad2412a53032caa2b6f92cfb8db5c5af322919e744e72c41388c22",
+      "published": "followup-release/run-5/B.jsonl",
+      "published_sha256": "fc36a28441ad2412a53032caa2b6f92cfb8db5c5af322919e744e72c41388c22",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-5/results.jsonl",
+      "source_sha256": "2f2ccd796275c04ac4719ef44b32ba6eef6ea4c9e9d3a94675816a911d8ed01c",
+      "published": "followup-release/run-5/results.jsonl",
+      "published_sha256": "2f2ccd796275c04ac4719ef44b32ba6eef6ea4c9e9d3a94675816a911d8ed01c",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-5/binary.sha256",
+      "source_sha256": "e6a61f0e0628e9c59b826c079249c7072d92a4482ddcf2694cfa9382ed2116b3",
+      "published": "followup-release/run-5/binary.sha256",
+      "published_sha256": "d34d8995143ca1f8df29aa8dc6196ead8bd196dad7c7147dbdb18f7afcfff17d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-release/run-5/source-head.txt",
+      "source_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "published": "followup-release/run-5/source-head.txt",
+      "published_sha256": "fa9b596bc221d68e0c5e7661bc4b98bd0127127443c20d4ce44d632790768f0b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/receiver.py",
+      "source_sha256": "3766303ac46c415ce9828e8112818ab663a4a39af8fc017085b52f23290ddee6",
+      "published": "followup-transport/receiver.py",
+      "published_sha256": "3766303ac46c415ce9828e8112818ab663a4a39af8fc017085b52f23290ddee6",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/proxy.py",
+      "source_sha256": "e81d3ac0c6cbc250c63231c6102ef71c13f20afa38ecb033268e1b621c3645c6",
+      "published": "followup-transport/proxy.py",
+      "published_sha256": "e81d3ac0c6cbc250c63231c6102ef71c13f20afa38ecb033268e1b621c3645c6",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/client_test.py",
+      "source_sha256": "6fa5955ae129155de15ce54620f3ea66fac82861d1754e96c6a1f9cf99f998cb",
+      "published": "followup-transport/client_test.py",
+      "published_sha256": "7df10278067361a62c06c61d624670cf71af3aaba664995c325f0b51ebecef33",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved; personal home prefix redacted"
+    },
+    {
+      "source": "followup-transport/session.sh",
+      "source_sha256": "1751ccc8def54512a05f52f7775b5f3f042f1470139777bb4645aa11f00475c4",
+      "published": "followup-transport/session.sh",
+      "published_sha256": "1751ccc8def54512a05f52f7775b5f3f042f1470139777bb4645aa11f00475c4",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/run.py",
+      "source_sha256": "e95233c89c99494942733daa57286796e267590f60893a70b11e138d1be718a1",
+      "published": "followup-transport/run.py",
+      "published_sha256": "4ad2921a9012a0a18bcc2e366aa941a59967968ddefbf83ee79c0c9e355f9ddc",
+      "transformation": "portable root/dependency inputs and launcher argument validation"
+    },
+    {
+      "source": "followup-transport/control-client.py",
+      "source_sha256": "a5d2b3c5b924d2c824e7ce072fff666fabfb5b460fd544ac54d0454ccc39f54a",
+      "published": "followup-transport/control-client.py",
+      "published_sha256": "cd82a4ffded6a1dba4265b1532332899fe3b9f638b251d7e126c62f5c6a33176",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved; personal home prefix redacted"
+    },
+    {
+      "source": "followup-transport/run_control.py",
+      "source_sha256": "af889eee287a49b3d0112ca174da147dd7bc298bfff151932d8f1bd53acb8ab9",
+      "published": "followup-transport/run_control.py",
+      "published_sha256": "783a50446ccbdef938bbe2a1d617576fdf38e2ce43789e5edd876b3d2f030e0d",
+      "transformation": "portable root/dependency inputs and launcher argument validation"
+    },
+    {
+      "source": "followup-transport/repetition-summary.json",
+      "source_sha256": "33789439224eee9f1dd931f6c8fd9ac840c5191032c842f7f8049eef46cc2370",
+      "published": "followup-transport/repetition-summary.json",
+      "published_sha256": "33789439224eee9f1dd931f6c8fd9ac840c5191032c842f7f8049eef46cc2370",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/retrospective-provenance.json",
+      "source_sha256": "cb11aeb922fb47d8bad3fc9c961a10600ffe9612f0fb8ddc190cde0ec0a78ce1",
+      "published": "followup-transport/retrospective-provenance.json",
+      "published_sha256": "3d0fbd48cb61f77eee3117a95d087f49f880207c661ec6d4c949e1888f5ceef7",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/cleanup-verification.json",
+      "source_sha256": "5ced4db5765597ea811e53a2bc67edae8536bc4ac0361b7bc678e336dcdcef7e",
+      "published": "followup-transport/cleanup-verification.json",
+      "published_sha256": "5ced4db5765597ea811e53a2bc67edae8536bc4ac0361b7bc678e336dcdcef7e",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/result.json",
+      "source_sha256": "dd8c160aaf27f554c2643b28b66ec34f27105a6169799bb2448b2d8f62fdd6c7",
+      "published": "followup-transport/backend-control-a-1/result.json",
+      "published_sha256": "dd8c160aaf27f554c2643b28b66ec34f27105a6169799bb2448b2d8f62fdd6c7",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/wire.jsonl",
+      "source_sha256": "ce42d6c552a6bd644afbc528e0d2f57a7918097a7c497c3c06bb78994adf798e",
+      "published": "followup-transport/backend-control-a-1/wire.jsonl",
+      "published_sha256": "ce42d6c552a6bd644afbc528e0d2f57a7918097a7c497c3c06bb78994adf798e",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/receiver.jsonl",
+      "source_sha256": "755d6da3964060a78f30a9effc73bb8d3ff19880cfb20381cee15b649d5f9e51",
+      "published": "followup-transport/backend-control-a-1/receiver.jsonl",
+      "published_sha256": "755d6da3964060a78f30a9effc73bb8d3ff19880cfb20381cee15b649d5f9e51",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-control-a-1/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/kwin-version.txt",
+      "source_sha256": "a26e1b3635c9d8ad79e24c3dd32f35d8e94f8e3d57f1578c228fe1fa7df0cc1e",
+      "published": "followup-transport/backend-control-a-1/kwin-version.txt",
+      "published_sha256": "a26e1b3635c9d8ad79e24c3dd32f35d8e94f8e3d57f1578c228fe1fa7df0cc1e",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-control-a-1/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-1/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-control-a-1/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/result.json",
+      "source_sha256": "98f0c9d947d3d0a0f36364ae3878dcd11080c10cb35c1e5547d957552050caa8",
+      "published": "followup-transport/backend-control-a-2/result.json",
+      "published_sha256": "98f0c9d947d3d0a0f36364ae3878dcd11080c10cb35c1e5547d957552050caa8",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/wire.jsonl",
+      "source_sha256": "6e12921a4650063a2a1ea2b3aea34bcbbf4c17e6b15342f739f30c718001ea98",
+      "published": "followup-transport/backend-control-a-2/wire.jsonl",
+      "published_sha256": "6e12921a4650063a2a1ea2b3aea34bcbbf4c17e6b15342f739f30c718001ea98",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/receiver.jsonl",
+      "source_sha256": "c72ad70e3bd0c0e0c8e99e519c73eb80da1004d5290c5411ca9ad5474b981f3c",
+      "published": "followup-transport/backend-control-a-2/receiver.jsonl",
+      "published_sha256": "c72ad70e3bd0c0e0c8e99e519c73eb80da1004d5290c5411ca9ad5474b981f3c",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-control-a-2/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/kwin-version.txt",
+      "source_sha256": "bb033fbba91e271e619eb085a977ab2dbb3a8a9a83e62f653327bdd2848dbe5b",
+      "published": "followup-transport/backend-control-a-2/kwin-version.txt",
+      "published_sha256": "bb033fbba91e271e619eb085a977ab2dbb3a8a9a83e62f653327bdd2848dbe5b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-control-a-2/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-2/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-control-a-2/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/result.json",
+      "source_sha256": "b2e59cc45074ab70175d5a7e7ff8373be3306663182bf8ee6e38d36c6029ad7f",
+      "published": "followup-transport/backend-control-a-3/result.json",
+      "published_sha256": "b2e59cc45074ab70175d5a7e7ff8373be3306663182bf8ee6e38d36c6029ad7f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/wire.jsonl",
+      "source_sha256": "27d94781ff605bf40521c85ce12bd0770e8f75cf0439f84d1fabc3dd02ea9281",
+      "published": "followup-transport/backend-control-a-3/wire.jsonl",
+      "published_sha256": "27d94781ff605bf40521c85ce12bd0770e8f75cf0439f84d1fabc3dd02ea9281",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/receiver.jsonl",
+      "source_sha256": "b517917c63b0a6ccde2cee604a754a286ef8f13f0c944841beda42ff06518d9c",
+      "published": "followup-transport/backend-control-a-3/receiver.jsonl",
+      "published_sha256": "b517917c63b0a6ccde2cee604a754a286ef8f13f0c944841beda42ff06518d9c",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-control-a-3/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/kwin-version.txt",
+      "source_sha256": "759756956f4e48d2802d670c06035ae2326e62fe554c00c8e71b34ecb187715f",
+      "published": "followup-transport/backend-control-a-3/kwin-version.txt",
+      "published_sha256": "759756956f4e48d2802d670c06035ae2326e62fe554c00c8e71b34ecb187715f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-control-a-3/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-a-3/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-control-a-3/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/result.json",
+      "source_sha256": "535bbe0d69ff170ac6969817b7c1aecc47faa9ba0c93ed6ff4d439ca8776a0ea",
+      "published": "followup-transport/backend-control-wxy-1/result.json",
+      "published_sha256": "535bbe0d69ff170ac6969817b7c1aecc47faa9ba0c93ed6ff4d439ca8776a0ea",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/wire.jsonl",
+      "source_sha256": "c915a4af1760c4e4d39d7998c8cd41568efce2784be38284c2c50f4cef3b290b",
+      "published": "followup-transport/backend-control-wxy-1/wire.jsonl",
+      "published_sha256": "c915a4af1760c4e4d39d7998c8cd41568efce2784be38284c2c50f4cef3b290b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/receiver.jsonl",
+      "source_sha256": "894a63dcc75991017c53503579c9d34de873c1a5d11c6efec7dd12a77ce1102f",
+      "published": "followup-transport/backend-control-wxy-1/receiver.jsonl",
+      "published_sha256": "894a63dcc75991017c53503579c9d34de873c1a5d11c6efec7dd12a77ce1102f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-control-wxy-1/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/kwin-version.txt",
+      "source_sha256": "94aa488722ae41277fa25d82032727d4048b06f6e5a1d2c6ed9385768ff6d565",
+      "published": "followup-transport/backend-control-wxy-1/kwin-version.txt",
+      "published_sha256": "94aa488722ae41277fa25d82032727d4048b06f6e5a1d2c6ed9385768ff6d565",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-control-wxy-1/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-1/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-control-wxy-1/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/result.json",
+      "source_sha256": "61af1b3bccc0d8fe0ea77d28afe44c07bbea671608b1eb227b98a0388425d714",
+      "published": "followup-transport/backend-control-wxy-2/result.json",
+      "published_sha256": "61af1b3bccc0d8fe0ea77d28afe44c07bbea671608b1eb227b98a0388425d714",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/wire.jsonl",
+      "source_sha256": "fc813399fdbd91b91acf9fe5042c270adc44eb2e531791d52e235862d65bca56",
+      "published": "followup-transport/backend-control-wxy-2/wire.jsonl",
+      "published_sha256": "fc813399fdbd91b91acf9fe5042c270adc44eb2e531791d52e235862d65bca56",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/receiver.jsonl",
+      "source_sha256": "8f7a98af17ed3cf0f911beab9b9b64554804a31e6f29be2a893eac8fa5da0b8d",
+      "published": "followup-transport/backend-control-wxy-2/receiver.jsonl",
+      "published_sha256": "8f7a98af17ed3cf0f911beab9b9b64554804a31e6f29be2a893eac8fa5da0b8d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-control-wxy-2/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/kwin-version.txt",
+      "source_sha256": "986c3048e943e8f75c8b0c9ba3a42839a28afceeb4d54fcd542c634974b9738f",
+      "published": "followup-transport/backend-control-wxy-2/kwin-version.txt",
+      "published_sha256": "986c3048e943e8f75c8b0c9ba3a42839a28afceeb4d54fcd542c634974b9738f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-control-wxy-2/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-2/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-control-wxy-2/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/result.json",
+      "source_sha256": "74277e2371cc9fbf2d4dbe07bbe1bad97ca93ff63d381b48fc8b8098f623c186",
+      "published": "followup-transport/backend-control-wxy-3/result.json",
+      "published_sha256": "74277e2371cc9fbf2d4dbe07bbe1bad97ca93ff63d381b48fc8b8098f623c186",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/wire.jsonl",
+      "source_sha256": "c45e309ebb8f814f6c7d3577ba0f646858f6ae3288fbd887d12d5deb0f7929ae",
+      "published": "followup-transport/backend-control-wxy-3/wire.jsonl",
+      "published_sha256": "c45e309ebb8f814f6c7d3577ba0f646858f6ae3288fbd887d12d5deb0f7929ae",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/receiver.jsonl",
+      "source_sha256": "561ed49ae9472aa1f909c953220a0302adab4b19f7127235f96540d15528cf83",
+      "published": "followup-transport/backend-control-wxy-3/receiver.jsonl",
+      "published_sha256": "561ed49ae9472aa1f909c953220a0302adab4b19f7127235f96540d15528cf83",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-control-wxy-3/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/kwin-version.txt",
+      "source_sha256": "6a00b83e823cecd3d8a41496ab0341318848214cb3663f11005e2ba67347d12c",
+      "published": "followup-transport/backend-control-wxy-3/kwin-version.txt",
+      "published_sha256": "6a00b83e823cecd3d8a41496ab0341318848214cb3663f11005e2ba67347d12c",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-control-wxy-3/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-control-wxy-3/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-control-wxy-3/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/result.json",
+      "source_sha256": "be0b490080c13cd2b7e6640bc277937674b284d490465f38ee5c82886e6516b4",
+      "published": "followup-transport/backend-terminate-a-1/result.json",
+      "published_sha256": "be0b490080c13cd2b7e6640bc277937674b284d490465f38ee5c82886e6516b4",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/wire.jsonl",
+      "source_sha256": "6f083d8cac6a101147952ba31ecb8bcca30f4c6da79be7c021f612ad0a931bc0",
+      "published": "followup-transport/backend-terminate-a-1/wire.jsonl",
+      "published_sha256": "6f083d8cac6a101147952ba31ecb8bcca30f4c6da79be7c021f612ad0a931bc0",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/receiver.jsonl",
+      "source_sha256": "9c76f9a99be4abf944fb8316685cae1eceecb42a78b0fc61803c17718e79584d",
+      "published": "followup-transport/backend-terminate-a-1/receiver.jsonl",
+      "published_sha256": "9c76f9a99be4abf944fb8316685cae1eceecb42a78b0fc61803c17718e79584d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-terminate-a-1/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/kwin-version.txt",
+      "source_sha256": "32f7df3177e8f55ff2a7c1f5244a04dcb1cf0a17996783606cfdbbee9e4389de",
+      "published": "followup-transport/backend-terminate-a-1/kwin-version.txt",
+      "published_sha256": "32f7df3177e8f55ff2a7c1f5244a04dcb1cf0a17996783606cfdbbee9e4389de",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-terminate-a-1/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-1/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-terminate-a-1/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/result.json",
+      "source_sha256": "031099c6db1afbf94dd73f30939eabd4c5c8a8d16e544f4bd8171c6d03333042",
+      "published": "followup-transport/backend-terminate-a-2/result.json",
+      "published_sha256": "031099c6db1afbf94dd73f30939eabd4c5c8a8d16e544f4bd8171c6d03333042",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/wire.jsonl",
+      "source_sha256": "f9342650852757b72d7fc75ff894a2c1c9ece475ded7e454b2556906c564da4f",
+      "published": "followup-transport/backend-terminate-a-2/wire.jsonl",
+      "published_sha256": "f9342650852757b72d7fc75ff894a2c1c9ece475ded7e454b2556906c564da4f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/receiver.jsonl",
+      "source_sha256": "6150ab8a14e84764728fbe893c8bda09a4bcddda75ce340f5bdd9c5cc6d79e32",
+      "published": "followup-transport/backend-terminate-a-2/receiver.jsonl",
+      "published_sha256": "6150ab8a14e84764728fbe893c8bda09a4bcddda75ce340f5bdd9c5cc6d79e32",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-terminate-a-2/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/kwin-version.txt",
+      "source_sha256": "268ed6b6ec45e1f83cf18250048ea4e44da4d7dbe2cabbce61eecc78cf241782",
+      "published": "followup-transport/backend-terminate-a-2/kwin-version.txt",
+      "published_sha256": "268ed6b6ec45e1f83cf18250048ea4e44da4d7dbe2cabbce61eecc78cf241782",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-terminate-a-2/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-2/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-terminate-a-2/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/result.json",
+      "source_sha256": "543c902dbe370b92eaa4b0282f112be90038c60daabf14773823406eaaf09aca",
+      "published": "followup-transport/backend-terminate-a-3/result.json",
+      "published_sha256": "543c902dbe370b92eaa4b0282f112be90038c60daabf14773823406eaaf09aca",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/wire.jsonl",
+      "source_sha256": "2ff1ca7dd44dd0ea9dfa76a231c0e755f2b7588917cc642a6b7691ec85fec33f",
+      "published": "followup-transport/backend-terminate-a-3/wire.jsonl",
+      "published_sha256": "2ff1ca7dd44dd0ea9dfa76a231c0e755f2b7588917cc642a6b7691ec85fec33f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/receiver.jsonl",
+      "source_sha256": "e2e3221ccf53834ef9f384ddb84a716bd7df8b47e73d8cd29248d90809a0278e",
+      "published": "followup-transport/backend-terminate-a-3/receiver.jsonl",
+      "published_sha256": "e2e3221ccf53834ef9f384ddb84a716bd7df8b47e73d8cd29248d90809a0278e",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-terminate-a-3/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/kwin-version.txt",
+      "source_sha256": "43d2a2738c1fc3c73248cb40a9b3970872135a548019225c833b00e096149335",
+      "published": "followup-transport/backend-terminate-a-3/kwin-version.txt",
+      "published_sha256": "43d2a2738c1fc3c73248cb40a9b3970872135a548019225c833b00e096149335",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-terminate-a-3/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-a-3/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-terminate-a-3/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/result.json",
+      "source_sha256": "9bc4fb17d189fde7316e054b390a8f7acaeffb68866b3b536735a3287c4b8a8f",
+      "published": "followup-transport/backend-terminate-wxy-1/result.json",
+      "published_sha256": "9bc4fb17d189fde7316e054b390a8f7acaeffb68866b3b536735a3287c4b8a8f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/wire.jsonl",
+      "source_sha256": "3a9dc265db749198fcdb0b191784ccc95e8a0e9bdb4816a016d2b2b122edcd24",
+      "published": "followup-transport/backend-terminate-wxy-1/wire.jsonl",
+      "published_sha256": "3a9dc265db749198fcdb0b191784ccc95e8a0e9bdb4816a016d2b2b122edcd24",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/receiver.jsonl",
+      "source_sha256": "3f8f0ea8ec0a449dac91010f594b64a1cb479709831bebd8c63c41d75efea1e8",
+      "published": "followup-transport/backend-terminate-wxy-1/receiver.jsonl",
+      "published_sha256": "3f8f0ea8ec0a449dac91010f594b64a1cb479709831bebd8c63c41d75efea1e8",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-terminate-wxy-1/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/kwin-version.txt",
+      "source_sha256": "dc497cbc00f58239089e35b0ed1ab5514853c717962f5175c0efb5e98f2f87a0",
+      "published": "followup-transport/backend-terminate-wxy-1/kwin-version.txt",
+      "published_sha256": "dc497cbc00f58239089e35b0ed1ab5514853c717962f5175c0efb5e98f2f87a0",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-terminate-wxy-1/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-1/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-terminate-wxy-1/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/result.json",
+      "source_sha256": "285328a31cff30f34a6757bc9650a800fff603e45481902f0f592e13766ee131",
+      "published": "followup-transport/backend-terminate-wxy-2/result.json",
+      "published_sha256": "285328a31cff30f34a6757bc9650a800fff603e45481902f0f592e13766ee131",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/wire.jsonl",
+      "source_sha256": "5c0fa30ddfc75f644f6930fd00bba66b4780adb81c458761e7bba6550b9e51f3",
+      "published": "followup-transport/backend-terminate-wxy-2/wire.jsonl",
+      "published_sha256": "5c0fa30ddfc75f644f6930fd00bba66b4780adb81c458761e7bba6550b9e51f3",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/receiver.jsonl",
+      "source_sha256": "04f01459df0fc7d33042b5e3e1dc29f9039dbf0dcd7f0ddc25a615cfcec637be",
+      "published": "followup-transport/backend-terminate-wxy-2/receiver.jsonl",
+      "published_sha256": "04f01459df0fc7d33042b5e3e1dc29f9039dbf0dcd7f0ddc25a615cfcec637be",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-terminate-wxy-2/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/kwin-version.txt",
+      "source_sha256": "4c8ee6004d4307f1dcb3bafc3ac6f12d02705bcfcf1c48d0365acb636cb94c91",
+      "published": "followup-transport/backend-terminate-wxy-2/kwin-version.txt",
+      "published_sha256": "4c8ee6004d4307f1dcb3bafc3ac6f12d02705bcfcf1c48d0365acb636cb94c91",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-terminate-wxy-2/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-2/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-terminate-wxy-2/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/result.json",
+      "source_sha256": "3f961d99a764558c27dbad04eb13e407bfbca89461843a2787f89e18cc271417",
+      "published": "followup-transport/backend-terminate-wxy-3/result.json",
+      "published_sha256": "3f961d99a764558c27dbad04eb13e407bfbca89461843a2787f89e18cc271417",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/wire.jsonl",
+      "source_sha256": "d18f7b171992e82dee53ccce35c18c92629044c37af5e912a603c784ae254f7f",
+      "published": "followup-transport/backend-terminate-wxy-3/wire.jsonl",
+      "published_sha256": "d18f7b171992e82dee53ccce35c18c92629044c37af5e912a603c784ae254f7f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/receiver.jsonl",
+      "source_sha256": "865a4c64e2cc6ae17c82c350ede7310a50c85ed07ea52b061058398feb0ff3f7",
+      "published": "followup-transport/backend-terminate-wxy-3/receiver.jsonl",
+      "published_sha256": "865a4c64e2cc6ae17c82c350ede7310a50c85ed07ea52b061058398feb0ff3f7",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-terminate-wxy-3/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/kwin-version.txt",
+      "source_sha256": "e2dc3909991e7f56d4b2cfa97b7ffa800fc766511691bec77fc021d2ab7856d9",
+      "published": "followup-transport/backend-terminate-wxy-3/kwin-version.txt",
+      "published_sha256": "e2dc3909991e7f56d4b2cfa97b7ffa800fc766511691bec77fc021d2ab7856d9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-terminate-wxy-3/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-terminate-wxy-3/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-terminate-wxy-3/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/result.json",
+      "source_sha256": "15341e9fdff5317713026073a9e4aacadbc031ec7bb6d0e46c553be928f4005f",
+      "published": "followup-transport/backend-timeout-a-1/result.json",
+      "published_sha256": "15341e9fdff5317713026073a9e4aacadbc031ec7bb6d0e46c553be928f4005f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/wire.jsonl",
+      "source_sha256": "f3675eba1db2a98bc02868b92083f278594bc611787b19d803f2ad324526a970",
+      "published": "followup-transport/backend-timeout-a-1/wire.jsonl",
+      "published_sha256": "f3675eba1db2a98bc02868b92083f278594bc611787b19d803f2ad324526a970",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/receiver.jsonl",
+      "source_sha256": "4831ba7e3c7de2fde4cdf6336dc9472302df49ddf86b5a820ff9ea810c9388f8",
+      "published": "followup-transport/backend-timeout-a-1/receiver.jsonl",
+      "published_sha256": "4831ba7e3c7de2fde4cdf6336dc9472302df49ddf86b5a820ff9ea810c9388f8",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-timeout-a-1/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/kwin-version.txt",
+      "source_sha256": "6336bd50d5de67a6062a1e856029bd3f40d0cf3bd5cb4833585fef119330672d",
+      "published": "followup-transport/backend-timeout-a-1/kwin-version.txt",
+      "published_sha256": "6336bd50d5de67a6062a1e856029bd3f40d0cf3bd5cb4833585fef119330672d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-timeout-a-1/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-1/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-timeout-a-1/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/result.json",
+      "source_sha256": "7b4ac3c4e2748c29e15ff663a26f91a363de18012734345a1ddc427aea406678",
+      "published": "followup-transport/backend-timeout-a-2/result.json",
+      "published_sha256": "7b4ac3c4e2748c29e15ff663a26f91a363de18012734345a1ddc427aea406678",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/wire.jsonl",
+      "source_sha256": "9f57d0f10c10a34c24df5c5c2331d828b661bbb469f25012aa814bf69c199e8b",
+      "published": "followup-transport/backend-timeout-a-2/wire.jsonl",
+      "published_sha256": "9f57d0f10c10a34c24df5c5c2331d828b661bbb469f25012aa814bf69c199e8b",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/receiver.jsonl",
+      "source_sha256": "e496548a42d0c88d9c7eee5093b28d4de16f34ce0b7e8ae8de86e9523ca70b02",
+      "published": "followup-transport/backend-timeout-a-2/receiver.jsonl",
+      "published_sha256": "e496548a42d0c88d9c7eee5093b28d4de16f34ce0b7e8ae8de86e9523ca70b02",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-timeout-a-2/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/kwin-version.txt",
+      "source_sha256": "a9449bc63fe9c50f27f3b0a2a08df136c27ffeeb9bfcfc0c8311168834645d76",
+      "published": "followup-transport/backend-timeout-a-2/kwin-version.txt",
+      "published_sha256": "a9449bc63fe9c50f27f3b0a2a08df136c27ffeeb9bfcfc0c8311168834645d76",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-timeout-a-2/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-2/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-timeout-a-2/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/result.json",
+      "source_sha256": "8f30c461c768abd89f0e7246aaaec23e9ac1a3a88a30e5c6ab269b802a2edf8d",
+      "published": "followup-transport/backend-timeout-a-3/result.json",
+      "published_sha256": "8f30c461c768abd89f0e7246aaaec23e9ac1a3a88a30e5c6ab269b802a2edf8d",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/wire.jsonl",
+      "source_sha256": "5a164446a61cfa3a46e1b5d4d3b753b1d67ddb7ea587954abc759d7301733c25",
+      "published": "followup-transport/backend-timeout-a-3/wire.jsonl",
+      "published_sha256": "5a164446a61cfa3a46e1b5d4d3b753b1d67ddb7ea587954abc759d7301733c25",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/receiver.jsonl",
+      "source_sha256": "ad4f77767bb6d36fb70e470c5775a6dd8f4c827cf5b060337bdab7077795ebe8",
+      "published": "followup-transport/backend-timeout-a-3/receiver.jsonl",
+      "published_sha256": "ad4f77767bb6d36fb70e470c5775a6dd8f4c827cf5b060337bdab7077795ebe8",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-timeout-a-3/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/kwin-version.txt",
+      "source_sha256": "1fa1f66d1b9179dd4b966f528058c45b0c08520d8444f2b981e8cb327e0a7541",
+      "published": "followup-transport/backend-timeout-a-3/kwin-version.txt",
+      "published_sha256": "1fa1f66d1b9179dd4b966f528058c45b0c08520d8444f2b981e8cb327e0a7541",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-timeout-a-3/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-a-3/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-timeout-a-3/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/result.json",
+      "source_sha256": "0d55b28765a1b3d52831fd7ebd86ab72bd1d92c2780a1f596e4f07869215014c",
+      "published": "followup-transport/backend-timeout-wxy-1/result.json",
+      "published_sha256": "0d55b28765a1b3d52831fd7ebd86ab72bd1d92c2780a1f596e4f07869215014c",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/wire.jsonl",
+      "source_sha256": "bf741ce20c20f591e31b4dd78411dcb0abe0baf6cec747c91a28989609d103af",
+      "published": "followup-transport/backend-timeout-wxy-1/wire.jsonl",
+      "published_sha256": "bf741ce20c20f591e31b4dd78411dcb0abe0baf6cec747c91a28989609d103af",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/receiver.jsonl",
+      "source_sha256": "f12d9fa0c52c26083f4b875c821e527157e8f8004f912b13281f82c4b2982d1e",
+      "published": "followup-transport/backend-timeout-wxy-1/receiver.jsonl",
+      "published_sha256": "f12d9fa0c52c26083f4b875c821e527157e8f8004f912b13281f82c4b2982d1e",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-timeout-wxy-1/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/kwin-version.txt",
+      "source_sha256": "ea13b335b8439dcdc0e38c15ed41ad5528ce6c7ddc29e1e6a9a3cf3082209efb",
+      "published": "followup-transport/backend-timeout-wxy-1/kwin-version.txt",
+      "published_sha256": "ea13b335b8439dcdc0e38c15ed41ad5528ce6c7ddc29e1e6a9a3cf3082209efb",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-timeout-wxy-1/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-1/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-timeout-wxy-1/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/result.json",
+      "source_sha256": "544492f6a2f4a1698b6eae5d4c677661be4b832df051afb65f42a25b497a5298",
+      "published": "followup-transport/backend-timeout-wxy-2/result.json",
+      "published_sha256": "544492f6a2f4a1698b6eae5d4c677661be4b832df051afb65f42a25b497a5298",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/wire.jsonl",
+      "source_sha256": "b1ba774a6e140084571f524c001866b0f575f4e37133faa6e9a3d0e80f999de6",
+      "published": "followup-transport/backend-timeout-wxy-2/wire.jsonl",
+      "published_sha256": "b1ba774a6e140084571f524c001866b0f575f4e37133faa6e9a3d0e80f999de6",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/receiver.jsonl",
+      "source_sha256": "49a8531c99c0d2a8a5485c5c989a41b1c86bac88a99e8d5550aefbfabf71a886",
+      "published": "followup-transport/backend-timeout-wxy-2/receiver.jsonl",
+      "published_sha256": "49a8531c99c0d2a8a5485c5c989a41b1c86bac88a99e8d5550aefbfabf71a886",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-timeout-wxy-2/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/kwin-version.txt",
+      "source_sha256": "ec5296c97b50da893076f52852648e24eaba7b95194f10ac79ef14e2588a0140",
+      "published": "followup-transport/backend-timeout-wxy-2/kwin-version.txt",
+      "published_sha256": "ec5296c97b50da893076f52852648e24eaba7b95194f10ac79ef14e2588a0140",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-timeout-wxy-2/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-2/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-timeout-wxy-2/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/result.json",
+      "source_sha256": "002718e842393be0db3a2b6990b014fc95e08671ce4625c5b89a26adf54e1495",
+      "published": "followup-transport/backend-timeout-wxy-3/result.json",
+      "published_sha256": "002718e842393be0db3a2b6990b014fc95e08671ce4625c5b89a26adf54e1495",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/wire.jsonl",
+      "source_sha256": "f620e30eb723eb46fde82b578d34e3ebb9a995cd505c15c31c832a22f25cd8a7",
+      "published": "followup-transport/backend-timeout-wxy-3/wire.jsonl",
+      "published_sha256": "f620e30eb723eb46fde82b578d34e3ebb9a995cd505c15c31c832a22f25cd8a7",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/receiver.jsonl",
+      "source_sha256": "d7df23cfccb83703d2af518777defef6256ed583845f8abd1ccdfcc6c543de7f",
+      "published": "followup-transport/backend-timeout-wxy-3/receiver.jsonl",
+      "published_sha256": "d7df23cfccb83703d2af518777defef6256ed583845f8abd1ccdfcc6c543de7f",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/binary.sha256",
+      "source_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "published": "followup-transport/backend-timeout-wxy-3/binary.sha256",
+      "published_sha256": "95fb6ac3cfb48be0552d3c1da15829d99006525356492a677adeb55fe95c9436",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/kwin-version.txt",
+      "source_sha256": "76c83a147dc9484cab8d01bf0903f64ae852b6d4273c35a8dd3048bc395cf3f0",
+      "published": "followup-transport/backend-timeout-wxy-3/kwin-version.txt",
+      "published_sha256": "76c83a147dc9484cab8d01bf0903f64ae852b6d4273c35a8dd3048bc395cf3f0",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/versions.json",
+      "source_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "published": "followup-transport/backend-timeout-wxy-3/versions.json",
+      "published_sha256": "7628f674a59ffc62bce2fa65d728c481bffd5e58e4be272d06536c577fff1ce9",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "followup-transport/backend-timeout-wxy-3/preflight.json",
+      "source_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "published": "followup-transport/backend-timeout-wxy-3/preflight.json",
+      "published_sha256": "ff2fe1cd276ae1ba70a8b5a2474a33f5944738b348fa8c84336022a429e48725",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    },
+    {
+      "source": "scripts/Containerfile.driverlib",
+      "source_sha256": "1ff7f77635de28173c5f13cf38ba2dc7e680b19ebfc4aa1a58d23b42cbd71506",
+      "published": "scripts/Containerfile.driverlib",
+      "published_sha256": "1ff7f77635de28173c5f13cf38ba2dc7e680b19ebfc4aa1a58d23b42cbd71506",
+      "transformation": "local root/dependency path redaction only; otherwise byte-preserved"
+    }
+  ]
+}

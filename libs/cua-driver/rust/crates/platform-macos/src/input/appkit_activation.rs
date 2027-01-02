@@ -234,7 +234,7 @@ fn post_ns_mouse_event(
                 timestamp: uptime
                 windowNumber: window_id as isize
                 context: std::ptr::null::<AnyObject>()
-                eventNumber: 0isize
+                eventNumber: super::mouse::NEVER_RAISES as isize
                 clickCount: event.click_count as isize
                 pressure: event.pressure
             ];

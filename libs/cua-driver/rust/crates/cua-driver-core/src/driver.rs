@@ -465,7 +465,7 @@ impl<O: Os> Session<O> {
                         invalid("No matching button is held on this target in this session.")
                     })?;
                 let held = state.held.swap_remove(index);
-                button.gesture = held.0.gesture;
+                button.gesture_time = held.0.gesture_time;
                 drop(state);
                 let result = self.os.pointer_up(&button);
                 if result.is_err() {

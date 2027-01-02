@@ -2386,7 +2386,7 @@ fn run_generic_type_text_completion(spec: &BrowserSpec) {
         run_with_background_oracles(&mut fixture, |fixture| {
             let (x, y) = generic_editor_coordinates(fixture);
 
-            let payload = format!("BEGIN-{}-END", "0123456789abcdef".repeat(52));
+            let payload = format!("BEGIN-{}a😀b✅c-END", "0123456789abcdef".repeat(52));
             let requested_chars = payload.chars().count();
             let typed = fixture.driver.call(
                 "type_text",
@@ -2839,6 +2839,24 @@ fn run_click_moves_typing_off_address_bar(spec: &BrowserSpec) {
             assert_eq!(typed.action_effect(), Some("unverifiable"), "{}", typed.raw);
             wait_for_page_value(fixture, first);
             wait_for_native_omnibox_value(fixture, draft);
+
+            let page = cdp_page_websocket_for_url(fixture.cdp_port, fixture.server.page_url());
+            for (end, replacement, expected) in
+                [(10, "a😀b", "page-a😀b-only"), (9, "𐐀", "page-𐐀-only")]
+            {
+                let selection = harness_cdp_call_at_url(
+                    &page,
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": format!("document.getElementById('txt-input').setSelectionRange(5, {end})"),
+                    }),
+                );
+                assert!(selection.get("exceptionDetails").is_none(), "{selection}");
+                let typed = type_text(fixture, replacement);
+                assert!(!typed.is_error(), "replace selection: {}", typed.raw);
+                assert_eq!(page_value(fixture), expected);
+                wait_for_native_omnibox_value(fixture, draft);
+            }
 
             // The address bar has the focus again, and the page field is named by its x,y.
             click_address_bar(fixture);

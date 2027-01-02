@@ -336,6 +336,11 @@ impl Native {
                     (None, Some(wid)) => key_scope_or_refusal(pid, wid)?,
                     (entered, _) => entered,
                 };
+                let _activation = if foreground {
+                    None
+                } else {
+                    insert.activate_chromium_page(text)?
+                };
                 // Never clear here: that would violate insert-at-cursor
                 // semantics.
                 let before = insert.read_value();
@@ -395,10 +400,10 @@ impl TextAim {
         typed: Typed,
     ) -> Result<DeliveryOutcome, Refusal> {
         let (pid, mode, chars) = (input.pid as i32, input.call.delivery, self.chars);
-        if let Some(delivered) = typed.delivered_chars.filter(|sent| *sent < chars) {
-            return Err(Refusal::uncertain(format!(
-                "only the first {delivered} of {chars} characters arrived"
-            ))
+        if typed.delivered_chars.is_some_and(|sent| sent < chars) {
+            return Err(Refusal::uncertain(
+                "the field does not show the full text. Check for missing characters before editing it again",
+            )
             .reason("type_text_incomplete")
             .target(input.pid, input.window_id));
         }
@@ -1046,6 +1051,43 @@ struct Insert {
 }
 
 impl Insert {
+    // Chromium commits a surrogate pair through its input method, which ignores an unfocused
+    // renderer even when AX already reports the right key window. Keep the page active through
+    // read-back, without bringing the browser to the front.
+    fn activate_chromium_page(
+        &self,
+        text: &str,
+    ) -> anyhow::Result<Option<skylight::InAppActivation>> {
+        let pid = self.pid;
+        let Some(wid) = self.window_id else {
+            return Ok(None);
+        };
+        if self.terminal
+            || !text.chars().any(|c| c.len_utf16() > 1)
+            || !is_chromium_identity(&bundle_id_of(pid))
+            || skylight::front_process_matches(pid, wid) != Some(false)
+        {
+            return Ok(None);
+        }
+        let Some(field) = self.target() else {
+            return Ok(None);
+        };
+        if classify_target_web_area(pid, Some(*field as usize), Some(wid))
+            != WebAreaClassification::WebContent
+        {
+            return Ok(None);
+        }
+        let activation = skylight::InAppActivation::enter(pid, wid).ok_or_else(|| {
+            anyhow::anyhow!("could not focus the background browser window for typing")
+        })?;
+        if self.target().as_ref() != Some(&field) {
+            return Err(Refusal::new(RefusalCode::OperationFailed,
+                "the page field changed while preparing to type, so nothing was sent. Read the window again")
+                .reason("target_focus_unconfirmed").target(pid as u32, Some(wid.into())).into());
+        }
+        Ok(Some(activation))
+    }
+
     /// The element that gets the text, or `None` while the focus is not where the last click
     /// meant it to be.
     fn target(&self) -> Option<Ax> {

@@ -6,7 +6,7 @@
 //! lists the registry itself, and `--pid` serves `computer` alone. Only
 //! ignored desktop tests list windows or send input.
 
-use cua_driver_testkit::{CliDriver, RawDriver};
+use cua_driver_testkit::{CliDriver, IsolatedStateRoot, RawDriver};
 use serde_json::{json, Value};
 
 const MODERN: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
@@ -407,11 +407,11 @@ async fn check_stdio(args: &[&str]) {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let home = tempfile::tempdir().unwrap();
+    let home = IsolatedStateRoot::new().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cua-driver"))
         .arg("mcp")
         .args(args)
-        .env("CUA_DRIVER_RS_HOME", home.path())
+        .envs(home.env())
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
         .stdin(Stdio::piped())
@@ -468,11 +468,11 @@ async fn check_stdio(args: &[&str]) {
 
     // The host need not finish a rejected upload before getting the error.
     let reply = exchange(&format!("Content-Length: {MAX_COMMAND}\r\n\r\n")).await;
-    assert_eq!(reply["id"], Value::Null, "{args:?}: {reply}");
+    assert_eq!(reply.get("id"), Some(&Value::Null), "{args:?}: {reply}");
     assert_eq!(refusal(&reply).0, -32600, "{args:?}: {reply}");
     let payload = "x\n".repeat(MAX_COMMAND / 2);
     let reply = exchange(&format!("{payload}foo: bar\n")).await;
-    assert_eq!(reply["id"], Value::Null, "{args:?}: {reply}");
+    assert_eq!(reply.get("id"), Some(&Value::Null), "{args:?}: {reply}");
     assert_eq!(refusal(&reply).0, -32700, "{args:?}: {reply}");
 
     let reply = exchange("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n").await;

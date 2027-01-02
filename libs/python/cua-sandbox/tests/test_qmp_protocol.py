@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -212,6 +213,32 @@ async def test_concurrent_screenshots_do_not_share_a_file(temp, server, qmp):
     shots = await asyncio.gather(qmp.screenshot(), qmp.screenshot())
     assert shots[0] != shots[1]
     assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("fmt, quality", [("jpeg", 95), ("JpG", 37)])
+async def test_jpeg_screenshot_skips_png(temp, server, qmp, fmt, quality, monkeypatch):
+    image = pytest.importorskip("PIL.Image")
+    monkeypatch.setattr(
+        qmp_module, "_ppm_to_png", lambda _: pytest.fail("unexpected PNG conversion")
+    )
+    server.screen = (17, 9)
+    expected = BytesIO()
+    image.new("RGB", server.screen, (1, 1, 1)).save(expected, "JPEG", quality=quality)
+    assert await qmp.screenshot(format=fmt, quality=quality) == expected.getvalue()
+    assert list(temp.iterdir()) == []
+
+
+async def test_jpeg_preserves_rgb_for_nonstandard_ppm_maxval(qmp, monkeypatch):
+    image = pytest.importorskip("PIL.Image")
+    rgb = (10, 35, 128)
+
+    async def dump():
+        return b"P6\n1 1\n128\n" + bytes(rgb)
+
+    monkeypatch.setattr(qmp, "_screendump", dump)
+    expected = BytesIO()
+    image.new("RGB", (1, 1), rgb).save(expected, "JPEG", quality=95)
+    assert await qmp.screenshot(format="jpeg") == expected.getvalue()
 
 
 async def test_a_transport_that_is_never_connected_leaves_nothing_behind(temp):

@@ -5,7 +5,7 @@ control without any agent installed inside the guest OS.
 This enables sandboxing of stock OS images (e.g. Android-x86, raw Linux ISOs).
 
 QMP commands used:
-  - screendump          → screenshot (PNG via PPM conversion)
+  - screendump          → screenshot (PNG or JPEG from PPM)
   - input-send-event    → mouse move, click, scroll
   - send-key            → keyboard input
   - query-status        → VM status checks
@@ -276,10 +276,22 @@ class QMPTransport(Transport):
         return ppm_data
 
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
-        """Capture a screenshot via QMP screendump → PPM → PNG."""
+        """Capture a screenshot from a QMP screendump."""
         from cua_sandbox.transport.base import convert_screenshot
 
-        return convert_screenshot(_ppm_to_png(await self._screendump()), format, quality)
+        ppm = await self._screendump()
+        if format.lower() in ("jpeg", "jpg"):
+            # Pillow reads QEMU's 8-bit RGB frames directly. Other layouts keep the PNG parser.
+            width, height = _ppm_dimensions(ppm)
+            header = b"P6\n%d %d\n255\n" % (width, height)
+            if (
+                width > 0
+                and height > 0
+                and ppm.startswith(header)
+                and len(ppm) == len(header) + width * height * 3
+            ):
+                return convert_screenshot(ppm, format, quality)
+        return convert_screenshot(_ppm_to_png(ppm), format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
         w, h = _ppm_dimensions(await self._screendump())

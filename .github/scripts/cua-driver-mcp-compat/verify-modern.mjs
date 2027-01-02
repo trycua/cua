@@ -45,7 +45,6 @@ const expectedFiles = [
   'RECORDING.md',
   'RUNTIME.md',
   'SKILL.md',
-  'VISUAL.md',
   'WINDOWS.md',
   'WORKFLOW.md',
 ];
@@ -54,16 +53,13 @@ const driver = process.env.CUA_DRIVER_BINARY && resolve(process.env.CUA_DRIVER_B
 assert(driver, 'CUA_DRIVER_BINARY must name the source-built candidate');
 const args = process.env.CUA_DRIVER_MCP_ARGS
   ? JSON.parse(process.env.CUA_DRIVER_MCP_ARGS)
-  : ['mcp', '--direct', '--legacy-mcp'];
+  : ['mcp', '--direct'];
 assert(Array.isArray(args) && args.every((arg) => typeof arg === 'string'));
 // An externally managed proxy must name its isolated socket explicitly.
 assert(
   args.includes('--direct') || args.includes('--socket'),
   'use --direct or an explicit isolated --socket'
 );
-// A direct runtime packs the registry into apps, computer and routers
-// unless --legacy-mcp selects the registry itself.
-const packed = args.includes('--direct') && !args.includes('--legacy-mcp');
 const PREVIEW = 'cua://live/preview';
 const state = await mkdtemp(join(tmpdir(), 'cua-modern-mcp-'));
 const env = {};
@@ -90,7 +86,6 @@ Object.assign(env, {
   XDG_CACHE_HOME: join(state, 'cache'),
   CUA_DRIVER_HOME: join(state, 'driver'),
   CUA_DRIVER_RS_HOME: join(state, 'driver'),
-  CUA_DRIVER_PERMISSION_MODE: 'standard',
   CUA_DRIVER_RS_TELEMETRY_ENABLED: 'false',
   NO_COLOR: '1',
 });
@@ -201,50 +196,17 @@ try {
   assert(discovery.supportedVersions.includes(VERSION));
   assert.deepEqual(discovery.capabilities.extensions['io.modelcontextprotocol/skills'], {});
   const { tools } = await client.listTools();
-  if (packed) {
-    assert.deepEqual(
-      tools.map((tool) => tool.name),
-      ['apps', 'computer', 'browser']
-    );
-    // Nothing is selected, so computer refuses without touching the desktop.
-    const unselected = await client.callTool({ name: 'computer', arguments: {} });
-    assert.equal(unselected.isError, true);
-    assert.equal(unselected.content[0].text, 'No app selected. Use apps to select an app.');
-  } else {
-    assert.deepEqual(
-      tools.map((tool) => tool.name)
-        .filter((name) => name === 'get_browser_state' || name === 'select_browser_tab' || name.startsWith('browser_'))
-        .sort(),
-      ['browser_cdp', 'browser_prepare', 'browser_window_tabs', 'get_browser_state', 'select_browser_tab']
-    );
-    for (const [name, fields] of [
-      ['browser_window_tabs', ['pid', 'window_id']],
-      ['select_browser_tab', ['pid', 'tab_ref', 'window_id']],
-    ]) {
-      const tool = tools.find((tool) => tool.name === name);
-      assert.deepEqual([...tool.inputSchema.required].sort(), fields);
-      assert.equal(tool.inputSchema.additionalProperties, false);
-      assert.equal(tool.annotations.readOnlyHint, name === 'browser_window_tabs');
-      assert.equal(tool.outputSchema.type, 'object');
-    }
-    const bind = tools.find((tool) => tool.name === 'get_browser_state').inputSchema;
-    assert.deepEqual(Object.keys(bind.properties).sort(), [
-      'include_screenshot',
-      'include_snapshot',
-      'pid',
-      'query',
-      'refresh_target_id',
-      'region',
-      'session',
-      'tab_id',
-      'window_id',
-    ]);
-    assert.equal(bind.additionalProperties, false);
-    assert(tools.some((tool) => tool.name === 'get_config'));
-    const config = await client.callTool({ name: 'get_config', arguments: {} });
-    assert.notEqual(config.isError, true, 'read-only get_config failed');
-    assert(config.content.length > 0);
-  }
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ['apps', 'computer', 'browser']
+  );
+  // Nothing is selected, so computer refuses without touching the desktop.
+  const unselected = await client.callTool({ name: 'computer', arguments: {} });
+  assert.equal(unselected.isError, true);
+  assert.equal(
+    unselected.content[0].text,
+    'No app selected. Use apps to select an app, or target desktop.'
+  );
 
   const catalog = await client.request({ method: 'skills/list', params: {} }, ResultSchema);
   assert.equal(catalog.skills.length, 1);
@@ -261,10 +223,9 @@ try {
     resources.resources.map((item) => item.uri).filter((uri) => uri !== PREVIEW).sort(),
     expectedFiles.map((name) => `skill://cua-driver/${name}`)
   );
-  assert.equal(
+  assert(
     resources.resources.some((item) => item.uri === PREVIEW),
-    packed,
-    'only the packed surface lists the live preview'
+    'the live preview is listed'
   );
   assert.deepEqual(
     skill.resources.map((item) => item.uri).sort(),
@@ -281,14 +242,11 @@ try {
     assert.equal(content.mimeType, 'text/markdown');
     const data = Buffer.from(content.text, 'utf8');
     const source = readFileSync(join(sourcePack, name));
-    const split = packed && name === 'BROWSER.md'
-      ? source.indexOf('### CLI and legacy MCP')
-      : source.length;
-    assert(split > 0, 'missing browser guide boundary');
-    assert.deepEqual(data, source.subarray(0, split), `${name}: embedded source mismatch`);
-    if (packed) {
-      assert.doesNotMatch(content.text, /browser_|get_browser_state|browser\.(?:list|attach|page)\(|snapshot_format/);
-    }
+    assert.deepEqual(data, source, `${name}: embedded source mismatch`);
+    assert.doesNotMatch(
+      content.text,
+      /browser_|get_browser_state|browser\.(?:list|attach|page)\(|snapshot_format/
+    );
     assert.equal(manifest.size, data.length);
     assert.equal(manifest.digest, `sha256:${createHash('sha256').update(data).digest('hex')}`);
     bytes += data.length;

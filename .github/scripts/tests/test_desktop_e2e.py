@@ -479,7 +479,7 @@ def test_browser_shards_keep_each_product_and_case_once(tmp_path):
         "standalone_browser_capture_bound_pixel_click_background_refusal",
         "standalone_browser_capture_bound_pixel_click_background_control",
         "standalone_browser_generic_wayland_existing_profile_refusal",
-        "standalone_browser_existing_profile_standard_refusal",
+        "standalone_browser_existing_profile_policy_refusal",
     }
     assert "standalone_browser_cdp_modal" in expected
     rows = []

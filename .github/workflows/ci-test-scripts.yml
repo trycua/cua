@@ -68,7 +68,6 @@ on:
       # The open-files guard (scripts/ci/tests/test_nofile_limit.py) reads every shell script.
       - "**/*.sh"
       - "scripts/ci/macos/**"
-      - "libs/cua-driver/tests/perception-demo/**"
       # Release-wiring, channel, and installer tests read these inputs.
       - ".github/release-notes/**"
       - ".github/release-state/**"
@@ -255,10 +254,6 @@ jobs:
       - name: Test Cua Driver install and uninstall scripts
         if: needs.driver-release.outputs.metadata_only != 'true'
         run: python -m pytest libs/cua-driver/scripts/tests/ -v
-
-      - name: Test private evidence cache, envelope, and sanitizer contracts
-        if: needs.driver-release.outputs.metadata_only != 'true'
-        run: python -m pytest libs/cua-driver/tests/perception-demo/ -v
 
       - name: Test the action and read overlap example
         if: needs.driver-release.outputs.metadata_only != 'true'

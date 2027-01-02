@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live smoke for the cua-driver agent loop on a real desktop.
 
-Starts a cua-driver daemon, talks MCP to it over `cua-driver mcp`, opens the
+Starts a cua-driver daemon, calls its primitives over its socket, opens the
 fixture window (GTK3 on Linux, WinForms on Windows) and checks:
 
   * get_window_state's default (lean) output and `full_output: true`,
@@ -19,9 +19,7 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * with --check-live, the live stdio host (`cua-driver mcp --pid`) serves only `computer`, can publish a
     preview, interrupt a batch, revoke access and hover with the
     appropriate pointer. Bare `cua-driver mcp` switches `computer` between
-    two more fixtures with `apps`; a view of one never acts on the other,
-    and the individual recording controls on that connection capture
-    `computer`'s clicks.
+    two more fixtures with `apps`; a view of one never acts on the other.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -47,6 +45,9 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "lib"))
+from driver_primitives import DriverError, Primitives  # noqa: E402
+
 TITLE = "Cua Live Smoke"
 WINDOWS = sys.platform == "win32"
 
@@ -64,13 +65,8 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, desktop=False):
-        if desktop:
-            command = ["mcp"]
-        elif live_pid is None:
-            command = ["mcp", "--legacy-mcp", "--socket", socket]
-        else:
-            command = ["mcp", "--pid", str(live_pid)]
+    def __init__(self, driver, env, log, *, live_pid=None, foreground=False):
+        command = ["mcp"] if live_pid is None else ["mcp", "--pid", str(live_pid)]
         if foreground:
             command.append("--foreground")
         self.proc = subprocess.Popen(
@@ -122,6 +118,23 @@ class Mcp:
             self.proc.kill()
 
 
+class Daemon:
+    """The daemon's primitives, with each reply shaped like an MCP one."""
+
+    def __init__(self, socket):
+        self.driver = Primitives(socket)
+
+    def request(self, method, params, timeout=120):
+        assert method == "tools/call", method
+        try:
+            return {"result": self.driver.call(params["name"], params["arguments"], timeout)}
+        except DriverError as error:
+            return {"error": {"message": str(error)}}
+
+    def close(self):
+        self.driver.close()
+
+
 class Call:
     def __init__(self, tool, args, message):
         self.tool = tool
@@ -147,7 +160,7 @@ class Smoke:
     def __init__(self, mcp, out, open_session=None):
         self.mcp = mcp
         self.out = out
-        # Opens another initialized MCP session (its own session id) on the daemon.
+        # Opens another session: on the daemon, or an MCP host of its own.
         self.open_session = open_session
         self.results = []
         self.calls = []
@@ -226,7 +239,7 @@ def token(state, index):
 
 def start_daemon(driver, socket, env, log):
     daemon = subprocess.Popen(
-        [driver, "serve", "--socket", socket, "--no-permissions-gate", "--no-overlay"],
+        [driver, "serve", "--socket", socket, "--no-overlay"],
         stdin=subprocess.DEVNULL,
         stdout=log,
         stderr=log,
@@ -237,14 +250,14 @@ def start_daemon(driver, socket, env, log):
         if daemon.poll() is not None:
             raise RuntimeError(f"daemon exited with {daemon.returncode} during startup")
         probe = subprocess.run(
-            [driver, "call", "--socket", socket, "get_config", "{}"],
+            [driver, "status", "--socket", socket],
             capture_output=True,
             env=env,
         )
         if probe.returncode == 0:
             return daemon
         time.sleep(1)
-    raise RuntimeError("daemon did not answer get_config within 90 s")
+    raise RuntimeError("daemon did not answer within 90 s")
 
 
 def start_fixture(log):
@@ -564,7 +577,7 @@ def tool_text(live, name, args):
 
 def live_desktop_check(smoke, log):
     """Switch `computer` between two fresh fixtures on the desktop surface of bare `cua-driver mcp`."""
-    check = "desktop surface: apps switch, view isolation and recording"
+    check = "desktop surface: apps switch and view isolation"
     fixtures = [start_fixture(log), start_fixture(log)]
     desktop = None
     try:
@@ -588,7 +601,7 @@ def live_desktop_check(smoke, log):
         tools = [tool["name"] for tool in desktop.request("tools/list", {})["result"]["tools"]]
         if sorted(tools) != ["apps", "browser", "computer"]:
             raise RuntimeError(f"the desktop surface lists {tools}")
-        computer(desktop, {}, refusal="No app selected. Use apps to select an app.")
+        computer(desktop, {}, refusal="No app selected. Use apps to select an app")
         listed = tool_text(desktop, "apps", {})
         if f'"pid":{a}' not in listed or f'"pid":{b}' not in listed:
             raise RuntimeError("apps does not list both fixtures")
@@ -607,27 +620,16 @@ def live_desktop_check(smoke, log):
         refused.append(computer(desktop, stale, refusal="stale or missing view")["attempted"])
         if refused != [0, 0]:
             raise RuntimeError(f"a view of A dispatched input after the switch: {refused}")
-        recording = (smoke.out / "desktop-recording").resolve()
-        # The packed host forwards individual registry calls without listing
-        # them. Keep the recording and computer actions on the same connection.
-        tool_text(desktop, "start_recording", {"output_dir": str(recording)})
         view = computer(desktop, {"window": wb})
         plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": f"Count: {before[1] + 1}"}]}
         if computer(desktop, plan)["completed"] != 2:
             raise RuntimeError("missing click or expectation receipt on B")
-        tool_text(desktop, "stop_recording", {})
-        recorded = [
-            json.loads((turn / "action.json").read_text(encoding="utf-8")).get("tool")
-            for turn in sorted(recording.glob("turn-*"))
-        ]
-        if "click" not in recorded:
-            raise RuntimeError(f"the recording kept {recorded}, not computer's click")
         computer(desktop, {"stop": True})
         computer(desktop, {}, refusal="No app selected")
         after = counts(0)
         if after != (before[0] + 1, before[1] + 1):
             raise RuntimeError(f"expected independent counts {(before[0] + 1, before[1] + 1)}, got {after}")
-        smoke.record(check, "pass", f"A {before[0]} -> {after[0]}, B {before[1]} -> {after[1]}, recorded {recorded}")
+        smoke.record(check, "pass", f"A {before[0]} -> {after[0]}, B {before[1]} -> {after[1]}")
     except Exception as error:  # noqa: BLE001 - report a failed row, without image data
         smoke.record(check, "fail", f"{type(error).__name__}: {error}")
     finally:
@@ -1084,9 +1086,7 @@ def main():
     env.update(
         {
             "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
-            # Disposable CI desktop: no interactive approvals.
-            "CUA_DRIVER_PERMISSION_MODE": "unrestricted",
-            "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS": "1",
+            "CUA_DRIVER_RS_PERMISSIONS_GATE": "0",
         }
     )
     daemon_log = open(out / "daemon.log", "w", encoding="utf-8")
@@ -1097,8 +1097,9 @@ def main():
     fixture = None
 
     def open_session(*, live_pid=None, foreground=False, desktop=False):
-        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, foreground=foreground,
-                  desktop=desktop)
+        if live_pid is None and not desktop:
+            return Daemon(socket)
+        mcp = Mcp(driver, env, mcp_log, live_pid=live_pid, foreground=foreground)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()

@@ -57,7 +57,7 @@ def targets(lanes):
             tests.extend(MAC_NATIVE.split())
             libs.append("platform-macos")
     if lanes in ("queue", "capture", "all"):
-        tests.extend(["capture_contract_test", "perception_capture_loop_test"])
+        tests.append("capture_contract_test")
         if HOST == "linux":
             tests.extend(LINUX_CAPTURE.split())
         elif HOST == "win32":

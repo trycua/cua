@@ -56,9 +56,8 @@ jobs:
         run: |
           cargo fmt --manifest-path libs/cua-driver/rust/Cargo.toml --all -- --check
           node --test libs/cua-driver/tests/fixtures/shared/web/journal.test.cjs
-      - name: Run focused perception and platform-independent contracts
+      - name: Run focused platform-independent contracts
         working-directory: libs/cua-driver/rust
         run: |
-          cargo test --locked -p cua-driver-contract --test visual_contract
           cargo test --locked -p cua-perception --test protocol
           cargo test --locked -p cua-driver-core --lib

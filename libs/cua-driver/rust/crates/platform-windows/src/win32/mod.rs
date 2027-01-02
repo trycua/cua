@@ -19,7 +19,8 @@ pub(crate) use windows::{
     foreground_after_click_matches, foreground_matches_target_or_owned_window,
     has_shell_defview_child, is_desktop_worker_host, launch_or_reuse_packaged_app,
     list_windows_via_win32, lookup_window_for_pid, owned_windows, probe_packaged_launch_windows,
-    snapshot_visible_explorer_windows, visible_windows, window_closed_or_hidden,
-    window_display_scale, window_monitor_dpi, window_owner, window_owner_pid, PidWindowLookup,
+    snapshot_visible_explorer_windows, target_has_active_menu, visible_windows,
+    window_closed_or_hidden, window_display_scale, window_monitor_dpi, window_owner,
+    window_owner_pid, PidWindowLookup,
 };
 pub use windows::{list_windows, WindowInfo};

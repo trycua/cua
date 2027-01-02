@@ -420,22 +420,17 @@ fn for_each_visible_window<F: FnMut(u32, HWND)>(mut callback: F) {
     let _ = unsafe { EnumWindows(Some(visit::<F>), LPARAM(&mut callback as *mut F as isize)) };
 }
 
-/// When `menu_hwnd`'s GUI thread is actively in menu mode, return the top-level
-/// root HWND of its `hwndMenuOwner`.
-pub(crate) fn active_menu_owner_root(menu_hwnd: u64) -> Option<u64> {
+/// When `thread` (or the foreground thread when `thread == 0`) is actively in
+/// menu mode, return the top-level root HWND of its `hwndMenuOwner`.
+fn active_menu_owner_root_for_thread(thread: u32) -> Option<u64> {
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT, GUI_SYSTEMMENUMODE};
-    let hwnd = HWND(menu_hwnd as *mut _);
-    if hwnd.0.is_null() {
-        return None;
-    }
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: `info` is a writable struct of the declared size.
     unsafe {
-        let thread = GetWindowThreadProcessId(hwnd, None);
-        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() {
+        if GetGUIThreadInfo(thread, &mut info).is_err() {
             return None;
         }
         let menu_flags = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
@@ -450,6 +445,28 @@ pub(crate) fn active_menu_owner_root(menu_hwnd: u64) -> Option<u64> {
         };
         (!resolved.0.is_null()).then_some(resolved.0 as usize as u64)
     }
+}
+
+/// When `menu_hwnd`'s GUI thread is actively in menu mode, return the top-level
+/// root HWND of its `hwndMenuOwner`.
+pub(crate) fn active_menu_owner_root(menu_hwnd: u64) -> Option<u64> {
+    let hwnd = HWND(menu_hwnd as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    (thread != 0)
+        .then(|| active_menu_owner_root_for_thread(thread))
+        .flatten()
+}
+
+/// Fast check for whether `target`'s UI thread or the foreground thread is
+/// currently in menu mode for `target`. Avoids enumerating top-level windows
+/// on `get_window_state` when no menu is open.
+pub(crate) fn target_has_active_menu(target: u64) -> bool {
+    target != 0
+        && (active_menu_owner_root(target) == Some(target)
+            || active_menu_owner_root_for_thread(0) == Some(target))
 }
 
 /// Whether `hwnd` has a direct `SHELLDLL_DefView` child (Explorer's desktop

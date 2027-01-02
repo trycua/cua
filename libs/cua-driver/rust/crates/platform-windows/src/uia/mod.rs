@@ -491,6 +491,41 @@ unsafe fn walk_client(
     }
     state.complete = client.complete;
     let whole_window = Walker { client };
+    // A context menu (`TrackPopupMenu`) is a separate, unowned `#32768`
+    // top-level window, so UIA places it under the desktop root instead of
+    // the app window. Gate enumeration behind a cheap `GetGUIThreadInfo`
+    // check so normal-case reads without an open menu do no `EnumWindows`,
+    // and walk any matching menu before `root_elem` so a large window cannot
+    // exhaust the element budget while the menu owns input. Owned menu-bar
+    // menus and cascading submenus are already walked under their parent root.
+    let target_hwnd = hwnd.0 as usize as u64;
+    if let Some(pid) = popup_pid.filter(|_| crate::win32::target_has_active_menu(target_hwnd)) {
+        for menu in crate::win32::visible_windows(pid) {
+            if !state.can_fetch() {
+                break;
+            }
+            if !is_unowned_target_context_menu(
+                target_hwnd,
+                menu,
+                || crate::win32::combo::class_name(menu as isize),
+                || crate::win32::window_owner(menu),
+                || crate::win32::active_menu_owner_root(menu),
+                || crate::win32::windows::window_is_cloaked(HWND(menu as *mut _)),
+            ) {
+                continue;
+            }
+            match client
+                .automation
+                .ElementFromHandleBuildCache(HWND(menu as *mut _), &client.one)
+            {
+                Ok(root) => whole_window.walk_root(&root, &mut state),
+                Err(e) => {
+                    tracing::debug!(target: "uia", "open menu unavailable: {e}");
+                    state.mark_incomplete();
+                }
+            }
+        }
+    }
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
@@ -527,6 +562,24 @@ unsafe fn walk_client(
         elements_complete: state.complete,
         barred: None,
     }
+}
+
+/// Whether a visible top-level window is an unowned `#32768` context menu
+/// owned by `target` and distinct from `target` itself.
+fn is_unowned_target_context_menu(
+    target: u64,
+    menu: u64,
+    class_name: impl FnOnce() -> String,
+    owner: impl FnOnce() -> Option<u64>,
+    active_menu_owner: impl FnOnce() -> Option<u64>,
+    cloaked: impl FnOnce() -> Option<bool>,
+) -> bool {
+    menu != 0
+        && menu != target
+        && class_name() == crate::foreground_hit::WIN32_MENU_CLASS
+        && owner().is_none()
+        && active_menu_owner() == Some(target)
+        && cloaked() != Some(true)
 }
 
 // ApplicationFrameHost can own multiple unrelated frames. A hosted
@@ -1265,5 +1318,380 @@ mod tests {
         );
         assert_eq!(read_win32_edit_text(style_pw.0 as isize), None);
         assert_eq!(read_win32_edit_text(msg_pw.0 as isize), None);
+    }
+
+    #[test]
+    fn unowned_target_context_menu_filters_class_owner_target_and_cloaked() {
+        const TARGET: u64 = 0x1000;
+        const SIBLING: u64 = 0x1001;
+        const MENU: u64 = 0x2000;
+
+        // Unowned `#32768` whose active menu owner is `TARGET` is accepted
+        // whether DWM reports uncloaked or unavailable.
+        for cloaked in [Some(false), None] {
+            assert!(is_unowned_target_context_menu(
+                TARGET,
+                MENU,
+                || "#32768".into(),
+                || None,
+                || Some(TARGET),
+                || cloaked,
+            ));
+        }
+
+        // Owned menu-bar dropdowns or cascading submenus are skipped.
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            MENU,
+            || "#32768".into(),
+            || Some(TARGET),
+            || Some(TARGET),
+            || Some(false),
+        ));
+
+        // Same-PID sibling window menus and inactive `#32768` windows are skipped.
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            MENU,
+            || "#32768".into(),
+            || None,
+            || Some(SIBLING),
+            || Some(false),
+        ));
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            MENU,
+            || "#32768".into(),
+            || None,
+            || None,
+            || Some(false),
+        ));
+
+        // Cloaked, null, self, and non-`#32768` windows are skipped, and a
+        // class mismatch short-circuits before owner/thread/DWM queries.
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            MENU,
+            || "#32768".into(),
+            || None,
+            || Some(TARGET),
+            || Some(true),
+        ));
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            0,
+            || panic!("null handle should short-circuit"),
+            || panic!("null handle should short-circuit"),
+            || panic!("null handle should short-circuit"),
+            || panic!("null handle should short-circuit"),
+        ));
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            TARGET,
+            || panic!("target handle should short-circuit"),
+            || panic!("target handle should short-circuit"),
+            || panic!("target handle should short-circuit"),
+            || panic!("target handle should short-circuit"),
+        ));
+        assert!(!is_unowned_target_context_menu(
+            TARGET,
+            MENU,
+            || "#327689".into(),
+            || panic!("class mismatch should short-circuit"),
+            || panic!("class mismatch should short-circuit"),
+            || panic!("class mismatch should short-circuit"),
+        ));
+    }
+
+    #[test]
+    #[ignore = "opens a Win32 context menu on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn walk_window_state_includes_unowned_win32_context_menu() {
+        use std::sync::mpsc;
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+            DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, PostMessageW,
+            PostThreadMessageW, RegisterClassW, SetForegroundWindow, TrackPopupMenuEx,
+            TranslateMessage, MF_STRING, MSG, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+            TPM_TOPALIGN, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_QUIT, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        const WM_OPEN_POPUP: u32 = WM_APP + 1;
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_OPEN_POPUP {
+                let popup = CreatePopupMenu().expect("create popup menu");
+                let _ = AppendMenuW(popup, MF_STRING, 101, w!("AlphaItem"));
+                let _ = AppendMenuW(popup, MF_STRING, 102, w!("BetaItem"));
+                let _ = AppendMenuW(popup, MF_STRING, 103, w!("GammaItem"));
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = TrackPopupMenuEx(
+                    popup,
+                    (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY | TPM_RETURNCMD).0,
+                    rect.left + 40,
+                    rect.top + 60,
+                    hwnd,
+                    None,
+                );
+                let _ = DestroyMenu(popup);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        struct MenuWindows {
+            target: u64,
+            thread_id: u32,
+            join: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for MenuWindows {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(self.target as *mut _)),
+                        WM_CANCELMODE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                    let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let join = std::thread::spawn(move || unsafe {
+            let class = w!("CuaContextMenuWalkTest");
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let target = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("ContextMenuTarget"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                100,
+                400,
+                300,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create target window");
+            let sibling = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("ContextMenuSibling"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                520,
+                100,
+                300,
+                200,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create sibling window");
+            let _ = SetForegroundWindow(target);
+            ready_tx
+                .send((target.0 as u64, sibling.0 as u64, GetCurrentThreadId()))
+                .expect("send window handles");
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(sibling);
+            let _ = DestroyWindow(target);
+        });
+
+        let (target, sibling, thread_id) = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("test windows created");
+        let _guard = MenuWindows {
+            target,
+            thread_id,
+            join: Some(join),
+        };
+        let pid = std::process::id();
+
+        let menu_items = |tree: &mut UiaTreeResult| -> Vec<String> {
+            let nodes = std::mem::take(&mut tree.nodes);
+            let items = nodes
+                .iter()
+                .filter(|n| n.control_type == "MenuItem")
+                .filter_map(|n| n.name.clone())
+                .collect();
+            drop(WalkNodes(nodes));
+            items
+        };
+
+        // Warm up UIA client and measure normal-case walk with no menu open.
+        let _ = menu_items(&mut walk_window_state(
+            pid,
+            target,
+            None,
+            DEFAULT_MAX_DEPTH,
+            &mut WalkBudget::nodes_only(500),
+        ));
+        assert!(!crate::win32::target_has_active_menu(target));
+        let started = Instant::now();
+        for _ in 0..50 {
+            let _ = menu_items(&mut walk_window_state(
+                pid,
+                target,
+                None,
+                DEFAULT_MAX_DEPTH,
+                &mut WalkBudget::nodes_only(500),
+            ));
+        }
+        let walk_50 = started.elapsed();
+        let fast_start = Instant::now();
+        for _ in 0..1000 {
+            let _ = crate::win32::target_has_active_menu(target);
+        }
+        let fast_1000 = fast_start.elapsed();
+        let enum_start = Instant::now();
+        for _ in 0..1000 {
+            for menu in crate::win32::visible_windows(pid) {
+                let _ = crate::win32::combo::class_name(menu as isize);
+            }
+        }
+        let enum_1000 = enum_start.elapsed();
+        println!(
+            "normal-case timing: walk_window_state={:.3}ms/call (n=50) target_has_active_menu={:.4}ms/call visible_windows+class={:.4}ms/call",
+            walk_50.as_secs_f64() * 20.0,
+            fast_1000.as_secs_f64(),
+            enum_1000.as_secs_f64(),
+        );
+
+        let _front = crate::focus::Fronted::keep(target);
+        unsafe {
+            PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_OPEN_POPUP,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .expect("open context menu");
+        }
+        let menu_visible = || {
+            crate::win32::target_has_active_menu(target)
+                && crate::win32::visible_windows(pid).into_iter().any(|menu| {
+                    is_unowned_target_context_menu(
+                        target,
+                        menu,
+                        || crate::win32::combo::class_name(menu as isize),
+                        || crate::win32::window_owner(menu),
+                        || crate::win32::active_menu_owner_root(menu),
+                        || crate::win32::windows::window_is_cloaked(HWND(menu as *mut _)),
+                    )
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !menu_visible() {
+            assert!(
+                Instant::now() < deadline,
+                "TrackPopupMenuEx did not open an unowned #32768 menu for target"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Local-only walk (`popup_pid: None`) still sees only `root_elem` and
+        // misses the unowned `#32768` context menu.
+        let mut local_budget = WalkBudget::nodes_only(500);
+        let local_items = menu_items(&mut walk_tree_budgeted(
+            target,
+            None,
+            DEFAULT_MAX_DEPTH,
+            &mut local_budget,
+        ));
+        assert!(
+            !local_items.iter().any(|name| name == "AlphaItem"),
+            "root_elem alone unexpectedly listed context menu items: {local_items:?}"
+        );
+
+        // `walk_window_state` includes every context menu item exactly once.
+        let mut state_budget = WalkBudget::nodes_only(500);
+        let items = menu_items(&mut walk_window_state(
+            pid,
+            target,
+            None,
+            DEFAULT_MAX_DEPTH,
+            &mut state_budget,
+        ));
+        for expected in ["AlphaItem", "BetaItem", "GammaItem"] {
+            let count = items
+                .iter()
+                .filter(|name| name.as_str() == expected)
+                .count();
+            assert_eq!(count, 1, "expected one {expected:?} in {items:?}");
+        }
+
+        // Menu is walked before `root_elem`, so a tight budget still includes it.
+        let mut tight_budget = WalkBudget::nodes_only(6);
+        let tight_items = menu_items(&mut walk_window_state(
+            pid,
+            target,
+            None,
+            DEFAULT_MAX_DEPTH,
+            &mut tight_budget,
+        ));
+        assert!(
+            tight_items.iter().any(|name| name == "AlphaItem"),
+            "tight budget missed context menu items: {tight_items:?}"
+        );
+
+        // A same-PID sibling window must not inherit `target`'s context menu.
+        let mut sibling_budget = WalkBudget::nodes_only(500);
+        let sibling_items = menu_items(&mut walk_window_state(
+            pid,
+            sibling,
+            None,
+            DEFAULT_MAX_DEPTH,
+            &mut sibling_budget,
+        ));
+        assert!(
+            !sibling_items.iter().any(|name| name == "AlphaItem"),
+            "sibling window leaked target context menu: {sibling_items:?}"
+        );
+
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_CANCELMODE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        while crate::win32::target_has_active_menu(target) {
+            assert!(
+                Instant::now() < close_deadline,
+                "context menu did not close after WM_CANCELMODE"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

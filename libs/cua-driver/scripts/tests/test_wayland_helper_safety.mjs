@@ -42,7 +42,10 @@ globalThis.helperMocks = {
     get: () => globalThis.helperMocks.cairo,
     construct: () => { bump('cairo'); return stub; },
   }),
-  Main: { layoutManager: stub },
+  Main: {
+    layoutManager: stub,
+    overview: { visible: false, hide() { this.visible = false; } },
+  },
 };
 register(`data:text/javascript,${encodeURIComponent(`
 export async function resolve(specifier, context, next) {
@@ -56,7 +59,7 @@ export async function load(url, context, next) {
     let source;
     if (name.endsWith('/extension.js')) source = 'export class Extension {}';
     else if (name.includes('/config.js')) source = 'export const PACKAGE_VERSION = globalThis.shellVersion';
-    else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager';
+    else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager; export const overview = globalThis.helperMocks.Main.overview;';
     else if (name.endsWith('/keyboardManager.js')) source = 'export const getKeyboardManager = () => globalThis.helperMocks.keyboard';
     else source = 'export default globalThis.helperMocks[' + JSON.stringify(name.replace('gi://', '')) + ']';
     return { format: 'module', source, shortCircuit: true };
@@ -248,4 +251,510 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.equal(helper._path, null, 'hiding stops the path');
   helper.disable();
   delete globalThis.helperClock;
+}
+
+// ActivateAsync: overview dismissal wait, observation-only focus checks, teardown cancellation, and error safety.
+{
+  const glib = globalThis.helperMocks.GLib;
+  const main = globalThis.helperMocks.Main;
+  const saved = {
+    hasVariant: Object.hasOwn(glib, 'Variant'),
+    Variant: glib.Variant,
+    hasSourceRemoveConst: Object.hasOwn(glib, 'SOURCE_REMOVE'),
+    SOURCE_REMOVE: glib.SOURCE_REMOVE,
+    hasSourceContinueConst: Object.hasOwn(glib, 'SOURCE_CONTINUE'),
+    SOURCE_CONTINUE: glib.SOURCE_CONTINUE,
+    get_monotonic_time: glib.get_monotonic_time,
+    timeout_add: glib.timeout_add,
+    source_remove: glib.source_remove,
+    overviewVisible: main.overview.visible,
+    overviewHide: main.overview.hide,
+    nodeGlobal: globalThis.global,
+    shellVersion: globalThis.shellVersion,
+    hasHelperClock: Object.hasOwn(globalThis, 'helperClock'),
+    helperClock: globalThis.helperClock,
+  };
+
+  let helper = null;
+  try {
+    let nextTimerId = 100;
+    const timers = new Map();
+    const removedTimers = [];
+    glib.Variant = class {
+      constructor(sig, val) {
+        this.sig = sig;
+        this.val = val;
+      }
+    };
+    glib.SOURCE_REMOVE = false;
+    glib.SOURCE_CONTINUE = true;
+    glib.timeout_add = (_prio, intervalMs, cb) => {
+      const id = nextTimerId++;
+      timers.set(id, { intervalMs, cb });
+      return id;
+    };
+    glib.source_remove = id => {
+      removedTimers.push(id);
+      timers.delete(id);
+      return true;
+    };
+
+    const activationTimers = () =>
+      [...timers.entries()].filter(([, t]) => t.intervalMs !== 33);
+    const makeInvocation = () => {
+      const replies = [];
+      const errors = [];
+      return {
+        replies,
+        errors,
+        return_value: v => replies.push(v),
+        return_dbus_error: (name, msg) => errors.push([name, msg]),
+      };
+    };
+
+    globalThis.shellVersion = '49';
+    const { default: Extension } = await import(`${extension}?activate49`);
+
+    // 1. Target not found replies immediately with [false] and schedules no timer.
+    {
+      timers.clear();
+      globalThis.helperClock = 10;
+      helper = new Extension();
+      helper.enable();
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [],
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([999], inv);
+      assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      assert.equal(activationTimers().length, 0);
+      helper.disable();
+      helper = null;
+    }
+
+    // 2. Normal activation settles at 100 ms with one target.activate call.
+    {
+      timers.clear();
+      globalThis.helperClock = 10;
+      main.overview.visible = false;
+      main.overview.hide = () => { throw new Error('hide must not run when overview is closed'); };
+      helper = new Extension();
+      helper.enable();
+      let activateCalls = 0;
+      const target = {
+        get_stable_sequence: () => 10,
+        activate() {
+          activateCalls += 1;
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([10], inv);
+      assert.equal(activateCalls, 1);
+      const [[timerId, timer]] = activationTimers();
+      assert.equal(timer.intervalMs, 100);
+      assert.equal(helper._pendingActivations.has(timerId), true);
+      globalThis.helperClock = 10.1;
+      assert.equal(timer.cb(), false);
+      assert.deepEqual(inv.replies.map(r => r.val), [[true]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+
+    // 3. Asynchronous overview dismissal holds the reply until overview.visible clears.
+    {
+      timers.clear();
+      globalThis.helperClock = 20;
+      main.overview.visible = true;
+      let hideCalls = 0;
+      main.overview.hide = () => { hideCalls += 1; };
+      helper = new Extension();
+      helper.enable();
+      let activateCalls = 0;
+      const target = {
+        get_stable_sequence: () => 42,
+        activate() {
+          activateCalls += 1;
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([42], inv);
+      assert.equal(activateCalls, 1);
+      assert.equal(hideCalls, 1);
+      const [[settleId, settleTimer]] = activationTimers();
+      assert.equal(settleTimer.intervalMs, 100);
+
+      // At 100 ms focus_window is already target, but overview still holds input.
+      globalThis.helperClock = 20.1;
+      assert.equal(settleTimer.cb(), false);
+      timers.delete(settleId);
+      assert.equal(inv.replies.length, 0, 'must not confirm while overview is visible');
+      const [[pollId, pollTimer]] = activationTimers();
+      assert.equal(pollTimer.intervalMs, 20);
+      assert.equal(helper._pendingActivations.has(pollId), true);
+
+      // At 240 ms overview is still closing.
+      globalThis.helperClock = 20.24;
+      assert.equal(pollTimer.cb(), true);
+      assert.equal(inv.replies.length, 0);
+
+      // At 260 ms _hideDone() has cleared overview.visible.
+      main.overview.visible = false;
+      globalThis.helperClock = 20.26;
+      assert.equal(pollTimer.cb(), false);
+      assert.deepEqual(inv.replies.map(r => r.val), [[true]]);
+      assert.equal(activateCalls, 1, 'no retry activation after overview closes');
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+
+    // 4. Overview that never closes times out at the 360 ms monotonic budget with [false].
+    {
+      timers.clear();
+      globalThis.helperClock = 30;
+      main.overview.visible = true;
+      main.overview.hide = () => {};
+      helper = new Extension();
+      helper.enable();
+      const target = {
+        get_stable_sequence: () => 43,
+        activate() {
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([43], inv);
+      const [[settleId, settleTimer]] = activationTimers();
+      globalThis.helperClock = 30.1;
+      assert.equal(settleTimer.cb(), false);
+      timers.delete(settleId);
+      const [[, pollTimer]] = activationTimers();
+      globalThis.helperClock = 30.34;
+      assert.equal(pollTimer.cb(), true);
+      assert.equal(inv.replies.length, 0);
+      globalThis.helperClock = 30.36;
+      assert.equal(pollTimer.cb(), false);
+      assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+
+    // 4b. Late overview dismissal after the 360 ms deadline is rejected even when focus_window matches.
+    {
+      timers.clear();
+      globalThis.helperClock = 35;
+      main.overview.visible = true;
+      main.overview.hide = () => {};
+      helper = new Extension();
+      helper.enable();
+      const target = {
+        get_stable_sequence: () => 44,
+        activate() {
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([44], inv);
+      const [[settleId, settleTimer]] = activationTimers();
+      globalThis.helperClock = 35.1;
+      assert.equal(settleTimer.cb(), false);
+      timers.delete(settleId);
+      const [[, pollTimer]] = activationTimers();
+
+      // Overview finishes closing after the 360 ms deadline (e.g. 365 ms -> tick at 369 ms).
+      main.overview.visible = false;
+      globalThis.helperClock = 35.369;
+      assert.equal(pollTimer.cb(), false);
+      assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+
+    // 4c. Exact 360_000 us boundary from a fractional-second monotonic start rejects late dismissal.
+    {
+      timers.clear();
+      let nowUs = 3_600_000_002;
+      glib.get_monotonic_time = () => nowUs;
+      try {
+        main.overview.visible = true;
+        main.overview.hide = () => {};
+        helper = new Extension();
+        helper.enable();
+        const target = {
+          get_stable_sequence: () => 45,
+          activate() {
+            globalThis.global.display.focus_window = target;
+          },
+        };
+        globalThis.global = {
+          get_current_time: () => 1234,
+          get_window_actors: () => [{ meta_window: target, visible: true }],
+          display: { focus_window: null },
+        };
+        const inv = makeInvocation();
+        helper.ActivateAsync([45], inv);
+        const [[settleId, settleTimer]] = activationTimers();
+        nowUs = 3_600_100_002;
+        assert.equal(settleTimer.cb(), false);
+        timers.delete(settleId);
+        const [[, pollTimer]] = activationTimers();
+
+        // Exactly 360_000 us after start: expired even with overview closed and target focused.
+        main.overview.visible = false;
+        nowUs = 3_600_360_002;
+        assert.equal(pollTimer.cb(), false);
+        assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+        assert.equal(helper._pendingActivations.size, 0);
+        helper.disable();
+        helper = null;
+      } finally {
+        glib.get_monotonic_time = saved.get_monotonic_time;
+      }
+    }
+
+    // 5. Overlapping A then B: each activates once, A returns [false] without stealing focus from B.
+    {
+      timers.clear();
+      globalThis.helperClock = 40;
+      main.overview.visible = false;
+      helper = new Extension();
+      helper.enable();
+      let aCalls = 0;
+      let bCalls = 0;
+      const winA = {
+        get_stable_sequence: () => 50,
+        activate() {
+          aCalls += 1;
+          globalThis.global.display.focus_window = winA;
+        },
+      };
+      const winB = {
+        get_stable_sequence: () => 51,
+        activate() {
+          bCalls += 1;
+          globalThis.global.display.focus_window = winB;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [
+          { meta_window: winA, visible: true },
+          { meta_window: winB, visible: true },
+        ],
+        display: { focus_window: null },
+      };
+      const invA = makeInvocation();
+      const invB = makeInvocation();
+      helper.ActivateAsync([50], invA);
+      globalThis.helperClock = 40.02;
+      helper.ActivateAsync([51], invB);
+      const [[, timerA], [, timerB]] = activationTimers();
+      globalThis.helperClock = 40.1;
+      assert.equal(timerA.cb(), false);
+      assert.deepEqual(invA.replies.map(r => r.val), [[false]]);
+      assert.equal(globalThis.global.display.focus_window, winB, 'A must not steal focus from B');
+      globalThis.helperClock = 40.12;
+      assert.equal(timerB.cb(), false);
+      assert.deepEqual(invB.replies.map(r => r.val), [[true]]);
+      assert.equal(aCalls, 1);
+      assert.equal(bCalls, 1);
+      helper.disable();
+      helper = null;
+    }
+
+    // 6. Two concurrent activations for the same window both succeed.
+    {
+      timers.clear();
+      globalThis.helperClock = 50;
+      main.overview.visible = false;
+      helper = new Extension();
+      helper.enable();
+      const target = {
+        get_stable_sequence: () => 52,
+        activate() {
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv1 = makeInvocation();
+      const inv2 = makeInvocation();
+      helper.ActivateAsync([52], inv1);
+      helper.ActivateAsync([52], inv2);
+      const [[, timer1], [, timer2]] = activationTimers();
+      globalThis.helperClock = 50.1;
+      assert.equal(timer1.cb(), false);
+      assert.equal(timer2.cb(), false);
+      assert.deepEqual(inv1.replies.map(r => r.val), [[true]]);
+      assert.deepEqual(inv2.replies.map(r => r.val), [[true]]);
+      helper.disable();
+      helper = null;
+    }
+
+    // 7. Target disappearing before settle replies [false] cleanly.
+    {
+      timers.clear();
+      globalThis.helperClock = 60;
+      main.overview.visible = false;
+      helper = new Extension();
+      helper.enable();
+      const target = {
+        get_stable_sequence: () => 53,
+        activate() {
+          globalThis.global.display.focus_window = target;
+        },
+      };
+      let actors = [{ meta_window: target, visible: true }];
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => actors,
+        display: { focus_window: null },
+      };
+      const inv = makeInvocation();
+      helper.ActivateAsync([53], inv);
+      const [[, timer]] = activationTimers();
+      actors = [];
+      globalThis.helperClock = 60.1;
+      assert.equal(timer.cb(), false);
+      assert.deepEqual(inv.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+
+    // 8. disable() removes all pending timers and settles every invocation with a cancellation error.
+    {
+      timers.clear();
+      removedTimers.length = 0;
+      globalThis.helperClock = 70;
+      main.overview.visible = false;
+      helper = new Extension();
+      helper.enable();
+      const target = {
+        get_stable_sequence: () => 54,
+        activate() {},
+      };
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => [{ meta_window: target, visible: true }],
+        display: { focus_window: null },
+      };
+      const inv1 = makeInvocation();
+      inv1.return_dbus_error = (name, msg) => {
+        inv1.errors.push([name, msg]);
+        throw new Error('first invocation already closed');
+      };
+      const inv2 = makeInvocation();
+      helper.ActivateAsync([54], inv1);
+      helper.ActivateAsync([54], inv2);
+      const [[id1, timer1], [id2, timer2]] = activationTimers();
+
+      helper.disable();
+      helper = null;
+      assert.ok(removedTimers.includes(id1));
+      assert.ok(removedTimers.includes(id2));
+      assert.deepEqual(inv1.errors, [['org.cua.WinRects.Cancelled', 'Extension disabled']]);
+      assert.deepEqual(inv2.errors, [['org.cua.WinRects.Cancelled', 'Extension disabled']]);
+      assert.equal(inv1.replies.length, 0);
+      assert.equal(inv2.replies.length, 0);
+
+      // Late callbacks firing post-disable do not reply again.
+      assert.equal(timer1.cb(), false);
+      assert.equal(timer2.cb(), false);
+      assert.equal(inv1.replies.length, 0);
+      assert.equal(inv2.replies.length, 0);
+    }
+
+    // 9. Exceptions in activate() or the timer callback settle [false] instead of hanging D-Bus.
+    {
+      timers.clear();
+      globalThis.helperClock = 80;
+      main.overview.visible = false;
+      helper = new Extension();
+      helper.enable();
+      const badTarget = {
+        get_stable_sequence: () => 55,
+        activate() { throw new Error('window destroyed'); },
+      };
+      const okTarget = {
+        get_stable_sequence: () => 56,
+        activate() {},
+      };
+      let throwInActors = false;
+      globalThis.global = {
+        get_current_time: () => 1234,
+        get_window_actors: () => {
+          if (throwInActors) throw new Error('compositor actor destroyed');
+          return [
+            { meta_window: badTarget, visible: true },
+            { meta_window: okTarget, visible: true },
+          ];
+        },
+        display: { focus_window: null },
+      };
+      const invBad = makeInvocation();
+      helper.ActivateAsync([55], invBad);
+      assert.deepEqual(invBad.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+
+      const invCb = makeInvocation();
+      helper.ActivateAsync([56], invCb);
+      const [[, timer]] = activationTimers();
+      throwInActors = true;
+      globalThis.helperClock = 80.1;
+      assert.equal(timer.cb(), false);
+      assert.deepEqual(invCb.replies.map(r => r.val), [[false]]);
+      assert.equal(helper._pendingActivations.size, 0);
+      helper.disable();
+      helper = null;
+    }
+  } finally {
+    if (helper) helper.disable();
+    if (saved.hasVariant) glib.Variant = saved.Variant;
+    else delete glib.Variant;
+    if (saved.hasSourceRemoveConst) glib.SOURCE_REMOVE = saved.SOURCE_REMOVE;
+    else delete glib.SOURCE_REMOVE;
+    if (saved.hasSourceContinueConst) glib.SOURCE_CONTINUE = saved.SOURCE_CONTINUE;
+    else delete glib.SOURCE_CONTINUE;
+    glib.get_monotonic_time = saved.get_monotonic_time;
+    glib.timeout_add = saved.timeout_add;
+    glib.source_remove = saved.source_remove;
+    main.overview.visible = saved.overviewVisible;
+    main.overview.hide = saved.overviewHide;
+    globalThis.global = saved.nodeGlobal;
+    globalThis.shellVersion = saved.shellVersion;
+    if (saved.hasHelperClock) globalThis.helperClock = saved.helperClock;
+    else delete globalThis.helperClock;
+  }
 }

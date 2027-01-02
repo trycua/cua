@@ -100,6 +100,9 @@ const TIP_Y = 30;
 const MAX_POSE_JSON = 256 * 1024;
 const MAX_PATH_SAMPLES = 2000;
 const PATH_FRAME_MS = 16;
+const ACTIVATE_SETTLE_MS = 100;
+const ACTIVATE_OVERVIEW_POLL_MS = 20;
+const ACTIVATE_OVERVIEW_BUDGET_US = 360_000;
 
 function finiteWithin(value, limit) {
   return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit;
@@ -646,6 +649,7 @@ function drawBadgeChip(cr, glyph, filled, fillColor) {
 export default class WinRectsExtension extends Extension {
   enable() {
     this._captureClones = new Map();
+    this._pendingActivations = new Map();
     if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 50)
       throw new Error('winrects@cua is unsupported on GNOME Shell 50 or newer for session safety');
     this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
@@ -808,6 +812,16 @@ export default class WinRectsExtension extends Extension {
     });
   }
   disable() {
+    const pendingActivations = [...this._pendingActivations];
+    this._pendingActivations.clear();
+    for (const [timerId, invocation] of pendingActivations) {
+      GLib.source_remove(timerId);
+      try {
+        invocation.return_dbus_error('org.cua.WinRects.Cancelled', 'Extension disabled');
+      } catch (_error) {
+        // Keep tearing down the remaining activations and actors.
+      }
+    }
     for (const entry of this._captureClones.values()) {
       GLib.source_remove(entry.timeout);
       entry.clone.destroy();
@@ -1036,16 +1050,67 @@ export default class WinRectsExtension extends Extension {
   }
 
   ActivateAsync([id], invocation) {
-    const target = this._windowForId(id);
-    if (!target) {
-      invocation.return_value(new GLib.Variant('(b)', [false]));
+    let timerId = 0;
+    let pollingOverview = false;
+    let settled = false;
+    const reply = (focused) => {
+      if (settled) return GLib.SOURCE_REMOVE;
+      settled = true;
+      if (timerId) this._pendingActivations.delete(timerId);
+      timerId = 0;
+      try {
+        invocation.return_value(new GLib.Variant('(b)', [focused]));
+      } catch (_error) {
+        // Connection already closed.
+      }
+      return GLib.SOURCE_REMOVE;
+    };
+    let target;
+    let deadlineUs;
+    try {
+      target = this._windowForId(id);
+      if (!target) {
+        reply(false);
+        return;
+      }
+      target.activate(global.get_current_time());
+      if (Main.overview?.visible && typeof Main.overview.hide === 'function')
+        Main.overview.hide();
+      deadlineUs = GLib.get_monotonic_time() + ACTIVATE_OVERVIEW_BUDGET_US;
+    } catch (_error) {
+      reply(false);
       return;
     }
-    target.activate(global.get_current_time());
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-      invocation.return_value(new GLib.Variant('(b)', [global.display.focus_window === target]));
-      return GLib.SOURCE_REMOVE;
-    });
+    const check = () => {
+      if (settled || !this._pendingActivations.has(timerId)) return GLib.SOURCE_REMOVE;
+      try {
+        if (this._windowForId(id) !== target) return reply(false);
+        if (GLib.get_monotonic_time() >= deadlineUs) return reply(false);
+        const overviewVisible = Boolean(Main.overview?.visible);
+        if (!overviewVisible) return reply(global.display.focus_window === target);
+        if (pollingOverview) return GLib.SOURCE_CONTINUE;
+        pollingOverview = true;
+        this._pendingActivations.delete(timerId);
+        timerId = 0;
+        const nextId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ACTIVATE_OVERVIEW_POLL_MS, check);
+        if (nextId) {
+          timerId = nextId;
+          this._pendingActivations.set(timerId, invocation);
+        } else {
+          reply(false);
+        }
+        return GLib.SOURCE_REMOVE;
+      } catch (_error) {
+        return reply(false);
+      }
+    };
+    try {
+      timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ACTIVATE_SETTLE_MS, check);
+      if (timerId && !settled) this._pendingActivations.set(timerId, invocation);
+      else if (!settled) reply(false);
+    } catch (_error) {
+      reply(false);
+    }
   }
   Move(id, x, y) {
     const window = this._windowForId(id);

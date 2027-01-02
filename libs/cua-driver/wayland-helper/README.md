@@ -25,9 +25,12 @@ It exposes `org.cua.WinRects` on the session bus:
   would type and refuses. `layout` is null when an XKB option lets a key switch
   layouts behind the Shell's back.
 - `Activate(id) -> bool`: activate one Shell stable-sequence window and report
-  whether the request was accepted. cua-driver verifies focus through a second
-  `GetRects` snapshot before sending focus-bound portal/libei input, preventing
-  input from leaking into whichever application happened to be focused.
+  whether the request was accepted. When the Shell overview is open, the helper
+  asks it to hide and waits within a bounded monotonic deadline until it closes
+  before confirming focus; pending activations are cancelled on extension
+  disable. cua-driver still verifies focus through a second `GetRects` snapshot
+  before sending focus-bound portal/libei input, preventing input from leaking
+  into whichever application happened to be focused.
 - `Move(id,x,y) -> bool` (API 13): place a window on the screen, which a
   Wayland client cannot ask for itself. `x`/`y` are the frame top-left corner in
   stage pixels, the same space `GetRects` reports; the id is the same stable

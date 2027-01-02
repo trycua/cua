@@ -627,6 +627,18 @@ fn stamp_window(event: &CGEvent, wid: u32, (x, y): (f64, f64)) {
     }
 }
 
+/// Field 0, `kCGMouseEventNumber`, of every pointer event posted to a pid: a
+/// number WindowServer never raises a window for.
+///
+/// On a press in a window that is not key, AppKit asks WindowServer to order
+/// that window front, passing the press's event number and timestamp.
+/// WindowServer ignores the request unless the number is above that of the last
+/// mouse-up it handled. It counts real clicks in a signed 16-bit field that
+/// wraps, so only the lowest value is never above it; 0 is above a wrapped one.
+/// The timestamp is no substitute: an old one only keeps the window behind the
+/// last one clicked, and crashes Chromium (see [`gesture_time`]).
+pub(super) const NEVER_RAISES: i64 = i16::MIN as i64;
+
 /// Stamp `event` and post it to `pid` over `route`.
 fn post_stamped(route: PostRoute, pid: i32, event: &CGEvent, stamp: Option<WindowStamp>) {
     let set = |field, value| set_integer_field(event.as_ptr().cast(), field, value);
@@ -636,6 +648,9 @@ fn post_stamped(route: PostRoute, pid: i32, event: &CGEvent, stamp: Option<Windo
         set(3, stamp.button);
         set(7, stamp.subtype);
         set(58, stamp.gesture_time);
+    }
+    if !matches!(event.get_type(), CGEventType::ScrollWheel) {
+        set(0, NEVER_RAISES);
     }
     // Chromium's synthetic-event filter checks for the target pid here.
     set(40, pid.into());
@@ -667,9 +682,6 @@ struct PointerStep {
     /// The window-local point, as WindowServer stamps a real click.
     local: (f64, f64),
     click_state: i64,
-    /// Field 0, the gesture phase of the Chromium recipe: move 2, primer down
-    /// 1, primer up 2, target 3. 0 leaves the field alone.
-    phase: i64,
     subtype: i64,
     delay_after_ms: u64,
 }
@@ -702,20 +714,19 @@ impl PointerStep {
         local: (f64, f64),
         primer_local: (f64, f64),
     ) -> [Self; 3] {
-        let step = |kind, point, local, click_state, phase, delay_after_ms| Self {
+        let step = |kind, point, local, click_state, delay_after_ms| Self {
             kind,
             point,
             local,
             click_state,
-            phase,
             subtype: 3,
             delay_after_ms,
         };
         use PointerKind::*;
         [
-            step(Move, point, local, 0, 2, CHROMIUM_MOVE_SETTLE_MS),
-            step(Down, OFF_SCREEN, primer_local, 1, 1, 1),
-            step(Up, OFF_SCREEN, primer_local, 1, 2, CHROMIUM_PRIMER_GAP_MS),
+            step(Move, point, local, 0, CHROMIUM_MOVE_SETTLE_MS),
+            step(Down, OFF_SCREEN, primer_local, 1, 1),
+            step(Up, OFF_SCREEN, primer_local, 1, CHROMIUM_PRIMER_GAP_MS),
         ]
     }
 
@@ -731,8 +742,6 @@ impl PointerStep {
 struct ClickRecipe {
     /// Send the off-screen activation primer of the Chromium recipe.
     primer: bool,
-    /// Stamp the gesture phases.
-    phases: bool,
     subtype: i64,
     settle_ms: u64,
     hold_ms: u64,
@@ -743,7 +752,6 @@ impl ClickRecipe {
     /// The Chromium-compatible background left click.
     const CHROMIUM: Self = Self {
         primer: true,
-        phases: true,
         subtype: 3,
         settle_ms: CHROMIUM_MOVE_SETTLE_MS,
         hold_ms: 1,
@@ -753,11 +761,10 @@ impl ClickRecipe {
     /// A mouse's pacing. An NSButton's mouseDown enters a modal tracking loop
     /// that polls for the matching mouseUp, and too short a hold can race its
     /// first poll and drop the click.
-    fn mouse(phases: bool, subtype: i64) -> Self {
+    fn mouse(subtype: i64) -> Self {
         let ms = |duration: Duration| duration.as_millis() as u64;
         Self {
             primer: false,
-            phases,
             subtype,
             settle_ms: ms(pacing::mouse_primer_settle()),
             hold_ms: ms(pacing::click_gap()),
@@ -776,13 +783,11 @@ fn click_plan(
     count: usize,
     recipe: ClickRecipe,
 ) -> Vec<PointerStep> {
-    let phase = |phase| if recipe.phases { phase } else { 0 };
-    let step = |kind, click_state, phase, delay_after_ms| PointerStep {
+    let step = |kind, click_state, delay_after_ms| PointerStep {
         kind,
         point,
         local,
         click_state,
-        phase,
         subtype: recipe.subtype,
         delay_after_ms,
     };
@@ -790,18 +795,13 @@ fn click_plan(
         let primer = PointerStep::chromium_primer(point, local, PRIMER_WINDOW_LOCAL);
         (primer.to_vec(), count.clamp(1, 2))
     } else {
-        let settled = step(PointerKind::Move, 0, phase(2), recipe.settle_ms);
+        let settled = step(PointerKind::Move, 0, recipe.settle_ms);
         (vec![settled], count.max(1))
     };
     for pair in 1..=count {
         let gap = if pair < count { recipe.gap_ms } else { 0 };
-        steps.push(step(
-            PointerKind::Down,
-            pair as i64,
-            phase(3),
-            recipe.hold_ms,
-        ));
-        steps.push(step(PointerKind::Up, pair as i64, phase(3), gap));
+        steps.push(step(PointerKind::Down, pair as i64, recipe.hold_ms));
+        steps.push(step(PointerKind::Up, pair as i64, gap));
     }
     steps
 }
@@ -843,9 +843,6 @@ impl Gesture {
         // modifiers the HID state holds, so a held or stuck Control would turn
         // a background click into a Control-click (a context menu).
         event.set_flags(self.flags);
-        if step.phase != 0 {
-            set_integer_field(event.as_ptr().cast(), 0, step.phase);
-        }
         let stamp = self.wid.map(|wid| WindowStamp {
             wid,
             location: step.local,
@@ -892,7 +889,6 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> a
         point: button.screen,
         local: button.local,
         click_state: 1,
-        phase: 0,
         subtype: 3,
         delay_after_ms: 0,
     })
@@ -941,26 +937,24 @@ pub fn click_pid(
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
     let (route, recipe, count) = match (button, aim.window, delivery) {
-        (PointerButton::Left, None, _) => (
-            PostRoute::SkyLightAndPublic,
-            ClickRecipe::mouse(false, 3),
-            count,
-        ),
+        (PointerButton::Left, None, _) => {
+            (PostRoute::SkyLightAndPublic, ClickRecipe::mouse(3), count)
+        }
         (PointerButton::Left, _, PidClick::Foreground) => {
-            (PostRoute::PublicPid, ClickRecipe::mouse(false, 3), count)
+            (PostRoute::PublicPid, ClickRecipe::mouse(3), count)
         }
         (PointerButton::Left, _, PidClick::JavaAwt) => {
-            (background_route(), ClickRecipe::mouse(true, 0), count)
+            (background_route(), ClickRecipe::mouse(0), count)
         }
         (PointerButton::Left, _, PidClick::Background) => {
             (background_route(), ClickRecipe::CHROMIUM, count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
-            (background_route(), ClickRecipe::mouse(false, 0), 1)
+            (background_route(), ClickRecipe::mouse(0), 1)
         }
         // Posting a right click through both transports delivered it to an
         // AppKit view twice: down, down, up, up (#4679).
-        _ => (background_route(), ClickRecipe::mouse(false, 3), 1),
+        _ => (background_route(), ClickRecipe::mouse(3), 1),
     };
     let (wid, local) = aim.window.unzip();
     let steps = click_plan(aim.screen, local.unwrap_or(aim.screen), count, recipe);
@@ -1057,7 +1051,6 @@ fn background_drag_plan(
         point,
         local: local(point),
         click_state: 1,
-        phase: 3,
         subtype: 0,
         delay_after_ms,
     };
@@ -1469,6 +1462,8 @@ mod post_sink {
         /// `(MOUSE_EVENT_DELTA_X, MOUSE_EVENT_DELTA_Y)`, parallel to `posted`.
         deltas: Vec<(i64, i64)>,
         locations: Vec<(f64, f64)>,
+        /// Field 0 (`kCGMouseEventNumber`), parallel to `posted`.
+        event_numbers: Vec<i64>,
     }
 
     thread_local! {
@@ -1493,6 +1488,7 @@ mod post_sink {
                     click_states: Vec::new(),
                     deltas: Vec::new(),
                     locations: Vec::new(),
+                    event_numbers: Vec::new(),
                 });
             });
             Self
@@ -1544,6 +1540,10 @@ mod post_sink {
         /// Each posted event's screen location.
         pub(super) fn locations(&self) -> Vec<(f64, f64)> {
             STATE.with(|state| state.borrow().as_ref().unwrap().locations.clone())
+        }
+
+        pub(super) fn event_numbers(&self) -> Vec<i64> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().event_numbers.clone())
         }
     }
 
@@ -1609,6 +1609,7 @@ mod post_sink {
             ));
             let location = event.location();
             state.locations.push((location.x, location.y));
+            state.event_numbers.push(event.get_integer_value_field(0));
             true
         })
     }
@@ -1755,6 +1756,38 @@ mod tests {
         );
     }
 
+    /// WindowServer raises a pressed window only for an event number above the
+    /// last mouse-up's, a wrapping signed 16-bit count.
+    #[test]
+    fn pointer_events_posted_to_a_pid_never_ask_for_their_window_to_be_raised() {
+        let numbers = |post: &dyn Fn()| {
+            let capture = Capture::start(true);
+            post();
+            capture.event_numbers()
+        };
+        for delivery in [
+            PidClick::Background,
+            PidClick::JavaAwt,
+            PidClick::Foreground,
+        ] {
+            for aim in [in_window(), Aim::desktop(AT.0, AT.1)] {
+                let clicked = numbers(&|| {
+                    click_pid(1, aim, PointerButton::Left, 2, delivery, &|| true).unwrap();
+                });
+                assert!(!clicked.is_empty());
+                assert!(
+                    clicked.iter().all(|n| *n == i64::from(i16::MIN)),
+                    "{delivery:?}: {clicked:?}"
+                );
+            }
+        }
+        let dragged = numbers(&|| {
+            let path = window_drag((100.0, 100.0), (200.0, 100.0), 2);
+            drag_background(42, path, |_, _| {}, || false).unwrap();
+        });
+        assert_eq!(dragged, [i64::from(i16::MIN); 7]);
+    }
+
     /// Field 58 is the event's timestamp, so the value a gesture's events share
     /// has to be a real uptime: Chromium's renderer crashes on a click that
     /// looks older than its page (#7292).
@@ -1894,23 +1927,22 @@ mod tests {
         assert_eq!(
             plan,
             [
-                (Move, screen, local, 0, 2, 15),
-                (Down, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 1, 1),
-                (Up, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 2, 100),
-                (Down, screen, local, 1, 3, 1),
-                (Up, screen, local, 1, 3, 0),
+                (Move, screen, local, 0, 15),
+                (Down, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 1),
+                (Up, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 100),
+                (Down, screen, local, 1, 1),
+                (Up, screen, local, 1, 0),
             ]
-            .map(|(kind, point, local, click_state, phase, delay_after_ms)| {
-                PointerStep {
+            .map(
+                |(kind, point, local, click_state, delay_after_ms)| PointerStep {
                     kind,
                     point,
                     local,
                     click_state,
-                    phase,
                     subtype: 3,
                     delay_after_ms,
                 }
-            })
+            )
         );
     }
 
@@ -2174,7 +2206,7 @@ mod tests {
             settle_ms: 12,
             hold_ms: 28,
             gap_ms: 80,
-            ..ClickRecipe::mouse(true, 0)
+            ..ClickRecipe::mouse(0)
         };
         let plan = click_plan((564.0, 504.0), (394.0, 310.0), 2, recipe);
         assert_eq!(
@@ -2350,7 +2382,6 @@ mod tests {
         );
         assert_eq!(plan[8].point, (300.0, 100.0));
         for step in &plan[3..] {
-            assert_eq!(step.phase, 3, "down, drags and up share one gesture phase");
             assert_eq!(step.click_state, 1);
         }
         assert_eq!(plan[4].delay_after_ms, 100);

@@ -107,8 +107,8 @@ export MOZ_ENABLE_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1
 unset NO_AT_BRIDGE SESSION_MANAGER
 
 # The browsers' own sandboxes, as far as this runtime carries them
-# (browser-sandbox.sh): Firefox's inner sandboxes go off under gVisor, so its
-# variables are exported into the session; Chromium's flags are read from
+# (browser-sandbox.sh): Firefox's inner sandboxes go off under gVisor on arm64,
+# so its variables are exported into the session; Chromium's flags are read from
 # desktop.env by /etc/chromium.d/cua-sandbox and by cua-driver.
 # shellcheck source=browser-sandbox.sh
 . "$(dirname "$0")/browser-sandbox.sh"

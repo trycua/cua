@@ -34,8 +34,8 @@ expect "runc with user namespaces: full sandboxes" \
     "moz=0" "$(env_for GVISOR=0 USERNS=1 MACHINE=x86_64)"
 expect "runc without user namespaces: --no-sandbox" \
     "CUA_DRIVER_BROWSER_NO_SANDBOX=1 moz=0" "$(env_for GVISOR=0 USERNS=0 MACHINE=aarch64)"
-expect "gVisor x86_64: Chromium sandbox kept, Firefox inner sandboxes off" \
-    "moz=5" "$(env_for GVISOR=1 USERNS=1 MACHINE=x86_64)"
+expect "gVisor x86_64: Chromium and Firefox sandboxes kept" \
+    "moz=0" "$(env_for GVISOR=1 USERNS=1 MACHINE=x86_64)"
 expect "gVisor arm64: seccomp layer off only" \
     "CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX=1 moz=5" "$(env_for GVISOR=1 USERNS=1 MACHINE=aarch64)"
 expect "gVisor arm64 never falls back to --no-sandbox" \

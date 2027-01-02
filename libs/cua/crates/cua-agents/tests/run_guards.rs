@@ -463,6 +463,50 @@ async fn a_lost_connection_does_not_end_a_wait_while_the_agent_works() {
     assert_eq!((r.status, r.text.as_str()), (RunStatus::Idle, "done"));
 }
 
+/// What a run's agent said in `turn`, as its event log has it.
+fn said(turn: u32, text: &str) -> String {
+    let said = json!({"seq": turn, "turn": turn, "type": "update", "update":
+        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}});
+    format!("{said}\n")
+}
+
+#[tokio::test]
+async fn a_wait_after_a_message_returns_the_answer_to_it() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = put_run(&server, &agents, br#"{"status":"idle","turn":1}"#.to_vec());
+    let events = format!("{dir}/events.jsonl");
+    server.state.put_file(&events, said(1, "one").into());
+    agents.guest().spawn(runner()).await.unwrap().detach();
+    // The runner looks at its inbox every 200 ms.
+    let inbox = format!("{dir}/inbox/");
+    let (state, guest) = (server.state.clone(), agents.guest().clone());
+    let runner = tokio::spawn(async move {
+        let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        let message = loop {
+            let files = state.files();
+            if let Some((path, _)) = files.into_iter().find(|(p, _)| p.starts_with(&inbox)) {
+                break path;
+            }
+            pause(10).await;
+        };
+        pause(200).await;
+        let status = |s: &str| json!({"status": s, "turn": 2}).to_string().into();
+        state.put_file(&format!("{dir}/state.json"), status("running"));
+        guest.remove(&message, false).await.unwrap();
+        pause(200).await;
+        state.put_file(&events, (said(1, "one") + &said(2, "two")).into());
+        state.put_file(&format!("{dir}/state.json"), status("idle"));
+    });
+    agents.send("run-1", "and two?", vec![]).await.unwrap();
+    let r = agents
+        .wait("run-1", std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    runner.await.unwrap();
+    assert_eq!((r.turn, r.text.as_str()), (2, "two"));
+}
+
 #[tokio::test]
 async fn a_wait_on_a_run_that_cannot_be_read_fails() {
     let server = MockServer::start(MockAuth::default()).await;

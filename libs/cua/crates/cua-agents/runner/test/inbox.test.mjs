@@ -110,3 +110,30 @@ t("a launch that failed does not cost the run its session", async (box) => {
   assert.deepEqual(box.agentLog().filter((l) => l.ev.startsWith("session_")).map((l) => l.ev), ["session_new", "session_load"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(box.run, "state.json"), "utf8")).turn, 2);
 });
+
+t("the run is not idle while a message waits for its turn", async (box) => {
+  box.script({
+    prompts: [
+      { match: "do the thing", steps: [{ pause: 1500 }] },
+      { match: ".", steps: [{ pause: 300 }, { say: "ok" }] },
+    ],
+  });
+  box.config({ exitWhenIdle: false });
+  const run = box.go({ epoch: 1, resume: false, timeoutMs: 20_000 });
+  const state = () => JSON.parse(fs.readFileSync(path.join(box.state, "state.json"), "utf8"));
+  const taken = (name) => until("read message", () => !fs.existsSync(path.join(box.run, "inbox", name)));
+  await until("prompt", () => box.prompts().length === 1);
+  // One sent during a turn, and one sent to an idle run.
+  for (const turn of [2, 3]) {
+    await taken(post(box, turn, { op: "prompt", text: "next" }));
+    const seen = new Set();
+    for (let s = state(); s.turn < turn; s = state()) {
+      seen.add(s.status);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(seen.has("idle"), false, `turn ${turn}: ${[...seen]}`);
+    await until("end of the turn", () => state().status === "idle");
+  }
+  post(box, 4, { op: "stop" });
+  assert.equal((await run).code, 0);
+});

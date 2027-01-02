@@ -203,7 +203,15 @@ struct Client {
 
 impl Client {
     fn spawn(endpoint: &str) -> Self {
-        let mut process = Process::spawn(&["mcp", "--legacy-mcp", "--socket", endpoint]);
+        Self::spawn_with_args(&["mcp", "--legacy-mcp", "--socket", endpoint])
+    }
+
+    fn spawn_packed(endpoint: &str) -> Self {
+        Self::spawn_with_args(&["mcp", "--socket", endpoint])
+    }
+
+    fn spawn_with_args(args: &[&str]) -> Self {
+        let mut process = Process::spawn(args);
         let stdin = process.0.stdin.take();
         let stdout = process.0.stdout.take().unwrap();
         let (tx, responses) = mpsc::channel();
@@ -529,4 +537,96 @@ async fn idle_reclaimed_sessions_are_recreated_through_the_daemon() {
     );
     client.call("start_session", json!({"session": "named-idle"}));
     client.call("get_config", json!({"session": "named-idle"}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_packed_proxy_reconnects_after_daemon_restart() {
+    #[cfg(unix)]
+    let directory = tempfile::Builder::new()
+        .prefix("cua-reconnect-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    #[cfg(unix)]
+    let endpoint = directory.path().join("d.sock").display().to_string();
+    #[cfg(target_os = "windows")]
+    let endpoint = format!(r"\\.\pipe\cua-reconnect-{}-daemon", std::process::id());
+    let daemon_args: [&str; 6] = [
+        "serve",
+        "--socket",
+        endpoint.as_str(),
+        "--no-overlay",
+        "--no-permissions-gate",
+        "--dangerously-bypass-approvals",
+    ];
+
+    let mut daemon = Process::spawn(&daemon_args);
+    let deadline = Instant::now() + BOUND;
+    while connect(&endpoint).await.is_err() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon exited during startup"
+        );
+        assert!(Instant::now() < deadline, "daemon readiness timeout");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client = Client::spawn_packed(&endpoint);
+    let before = client.request("tools/list", json!({}));
+    assert!(
+        !before["result"]["tools"]
+            .as_array()
+            .expect("packed tools")
+            .is_empty(),
+        "{before}"
+    );
+
+    let stop_status = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .args(["stop", "--socket", &endpoint])
+        .status()
+        .expect("run cua-driver stop");
+    assert!(
+        stop_status.success(),
+        "cua-driver stop status: {stop_status:?}"
+    );
+    let status = daemon.exit();
+    assert!(status.success(), "daemon stop status: {status:?}");
+    let deadline = Instant::now() + BOUND;
+    while connect(&endpoint).await.is_ok() {
+        assert!(Instant::now() < deadline, "old daemon still accepting");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        client.process.0.try_wait().unwrap().is_none(),
+        "default MCP proxy exited when its daemon stopped"
+    );
+
+    let mut restarted = Process::spawn(&daemon_args);
+    let deadline = Instant::now() + BOUND;
+    while connect(&endpoint).await.is_err() {
+        assert!(
+            restarted.0.try_wait().unwrap().is_none(),
+            "restarted daemon exited during startup"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "restarted daemon readiness timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = client.request("tools/list", json!({}));
+    assert!(
+        !after["result"]["tools"]
+            .as_array()
+            .expect("packed tools after reconnect")
+            .is_empty(),
+        "{after}"
+    );
+    assert!(
+        client.process.0.try_wait().unwrap().is_none(),
+        "default MCP proxy exited after daemon restart"
+    );
+    drop(client.stdin.take());
+    assert!(client.process.exit().success());
+    client.eof();
+    drop((restarted, client));
 }

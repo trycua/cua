@@ -497,7 +497,12 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
     let path = audit_path(host_dir);
     let lock = cua_home::open_private(
         &host_dir.join("spaces-audit.lock"),
-        std::fs::File::options().create(true).append(true),
+        // Windows File::lock rejects an append-only handle. Never truncate the
+        // shared lock file; the audit log itself remains append-only.
+        std::fs::File::options()
+            .create(true)
+            .read(true)
+            .append(true),
     )?;
     // Released when `lock` is closed, also if this process dies.
     lock.lock()?;

@@ -368,11 +368,11 @@
       "variant": "vm",
       "summary": "Omarchy edge (Arch, Hyprland) VM with Omarchy's cua-driver and Hyprland input plugin, plus cua-spacesd.",
       "spacesd": true,
-      "digest": "sha256:e4cbace3181064ac86c6f2391bb5a1af8cdfe3aab44ed10bac60a1e0dac3e6fb",
+      "digest": "sha256:367d3e08c7b8898adba78ff5f97c2c5d263bf01c709beaee6a6dac630c8c363c",
       "sizes": {
-        "digest": "sha256:e4cbace3181064ac86c6f2391bb5a1af8cdfe3aab44ed10bac60a1e0dac3e6fb",
+        "digest": "sha256:367d3e08c7b8898adba78ff5f97c2c5d263bf01c709beaee6a6dac630c8c363c",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:93b4e91ffd2949fa387096afab3490ca5eb2e994931767adf5b39e978de9b00e", "download": 1887181250, "unpacked": 1905459200, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:c19eca98d9085e971b1cb1cf9821f5d8ac723c017abe90729cba831ad83c8afd", "download": 2017002677, "unpacked": 2036400128, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],
@@ -391,11 +391,11 @@
       "variant": "vm",
       "summary": "The containerDisk the Omarchy VM boots. Resolved from omarchy:edge; not offered on its own.",
       "spacesd": true,
-      "digest": "sha256:cd3c0c9650945037632ec65c5be34c7ed41243b63a3b4e9bba49754910ab619f",
+      "digest": "sha256:3eae7a00879b040ef38210eac9bc9bbcd1ae918e25778f2fcdc5d679e0c1a1c9",
       "sizes": {
-        "digest": "sha256:cd3c0c9650945037632ec65c5be34c7ed41243b63a3b4e9bba49754910ab619f",
+        "digest": "sha256:3eae7a00879b040ef38210eac9bc9bbcd1ae918e25778f2fcdc5d679e0c1a1c9",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:93b4e91ffd2949fa387096afab3490ca5eb2e994931767adf5b39e978de9b00e", "download": 1887181250, "unpacked": 1905459200, "disk": 21474836480 }
+          { "arch": "amd64", "manifest": "sha256:c19eca98d9085e971b1cb1cf9821f5d8ac723c017abe90729cba831ad83c8afd", "download": 2017002677, "unpacked": 2036400128, "disk": 21474836480 }
         ]
       },
       "browsers": ["chromium"],

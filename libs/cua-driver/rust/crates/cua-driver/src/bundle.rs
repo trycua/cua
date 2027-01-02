@@ -85,7 +85,28 @@ pub fn app_name() -> &'static str {
 
 #[cfg(target_os = "macos")]
 pub fn app_bundle_path() -> String {
-    format!("/Applications/{}.app", app_name())
+    let name = app_name();
+    let installed = format!("/Applications/{name}.app");
+    let executable = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    resolve_app_bundle_path(Path::new(&installed), executable.as_deref(), name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn resolve_app_bundle_path(
+    installed: &Path,
+    executable: Option<&Path>,
+    app_name: &str,
+) -> std::path::PathBuf {
+    // Keep even broken symlinks visible to doctor's app bundle probe.
+    let fallback = match (installed.symlink_metadata(), executable) {
+        (Err(err), Some(exe)) if err.kind() == std::io::ErrorKind::NotFound => {
+            crate::duplicate_copies::enclosing_app_bundle(exe, app_name)
+        }
+        _ => None,
+    };
+    fallback.unwrap_or_else(|| installed.to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -128,5 +149,65 @@ mod tests {
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
         )));
         assert!(!path_is_local(Path::new("/tmp/cua-driver-local-test")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_bundle_wins_even_if_it_is_a_symlink_or_broken_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("CuaDriver.app");
+        let exe = dir
+            .path()
+            .join("other/CuaDriver.app/Contents/MacOS/cua-driver");
+        let resolve = || resolve_app_bundle_path(&installed, Some(&exe), "CuaDriver");
+
+        std::fs::create_dir(&installed).unwrap();
+        assert_eq!(resolve(), installed);
+
+        std::fs::remove_dir(&installed).unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &installed).unwrap();
+        assert_eq!(resolve(), installed);
+
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(resolve(), installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_install_uses_the_executables_own_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["CuaDriver", "CuaDriverLocal"] {
+            let installed = dir.path().join(format!("Applications/{name}.app"));
+            let bundle = dir.path().join(format!("{name}.app"));
+            let exe = bundle.join("Contents/MacOS/cua-driver");
+            assert_eq!(
+                resolve_app_bundle_path(&installed, Some(&exe), name),
+                bundle
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_install_keeps_the_standard_path_without_a_matching_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("Applications/CuaDriver.app");
+        for path in [
+            "CuaDriverLocal.app/Contents/MacOS/cua-driver",
+            "Cua Spaces.app/Contents/Helpers/cua-driver",
+            "CuaDriver.app/Contents/Helpers/cua-driver",
+        ] {
+            let exe = dir.path().join(path);
+            assert_eq!(
+                resolve_app_bundle_path(&installed, Some(&exe), "CuaDriver"),
+                installed
+            );
+        }
+        assert_eq!(
+            resolve_app_bundle_path(&installed, None, "CuaDriver"),
+            installed
+        );
     }
 }

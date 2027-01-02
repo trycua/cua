@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.29.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.2...cua-spacesd-v0.29.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cua-relay:** bound audit and session log disk and memory use ([#12017](https://github.com/trycua/cua/issues/12017)) ([01f5e5b](https://github.com/trycua/cua/commit/01f5e5bacfbf395301295ba5aab32dc16b7e475d))
+
 ## [0.29.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.29.1...cua-spacesd-v0.29.2) (2027-01-01)
 
 

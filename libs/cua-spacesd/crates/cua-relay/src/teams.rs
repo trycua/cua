@@ -25,7 +25,9 @@
 //!   them themselves), and that is audited.
 //! - **Audit.** Every team change, join, approval and machine open (once
 //!   per member device and machine per [`OPEN_AUDIT_INTERVAL_SECS`]) is a
-//!   line in the team's own log, bounded to [`TEAM_AUDIT_LIMIT`] entries.
+//!   line in the team's own log, bounded to [`TEAM_AUDIT_LIMIT`] entries,
+//!   and for all teams together to [`TEAMS_AUDIT_ENTRIES`] and
+//!   [`TEAMS_AUDIT_BYTES`].
 //!
 //! Persisted as one JSON file (atomic replace) next to the machine
 //! directory; in memory without one.
@@ -58,6 +60,16 @@ pub const MAX_INVITES: usize = 100;
 pub const MAX_TEAM_DEVICES: usize = 1000;
 /// Audit entries kept per team (oldest dropped first).
 pub const TEAM_AUDIT_LIMIT: usize = 5000;
+/// Audit entries kept for all teams together (oldest dropped first,
+/// whosever they are). They are in the teams file, which every change
+/// writes whole.
+pub const TEAMS_AUDIT_ENTRIES: usize = 50_000;
+/// Bytes of audit entries (as JSON) kept for all teams together.
+pub const TEAMS_AUDIT_BYTES: u64 = 16 << 20;
+/// Longest text in one field of an audit entry; the rest is cut.
+const AUDIT_FIELD_BYTES: usize = 1_024;
+/// `machine_opened` lines remembered to leave out repeats.
+const MAX_OPENED: usize = 50_000;
 /// An email invite lasts this long.
 pub const EMAIL_INVITE_TTL_SECS: u64 = 14 * 24 * 3600;
 /// A link invite lasts this long.
@@ -199,6 +211,61 @@ pub struct TeamAudit {
     pub machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// When it was recorded, in microseconds, later than every entry of any
+    /// team before it: the order in which the oldest go. 0 until it is, and
+    /// in files of earlier relays.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub at_us: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl TeamAudit {
+    /// Bytes this entry takes in the teams file (never less than it does:
+    /// its names, punctuation and numbers are under 140 bytes).
+    fn size(&self) -> u64 {
+        let texts = [&self.device, &self.subject, &self.machine, &self.detail];
+        let texts = texts.into_iter().flatten().chain([&self.kind, &self.actor]);
+        140 + texts
+            .map(|t| crate::journal::json_len(t) as u64)
+            .sum::<u64>()
+    }
+}
+
+/// Drops the oldest audit entries, across teams, once they pass
+/// `max_entries` or `max_bytes`; then a tenth more, so that this is rare.
+/// Returns how many went.
+fn bound_audit(teams: &mut BTreeMap<String, Team>, max_entries: usize, max_bytes: u64) -> usize {
+    let entries: usize = teams.values().map(|t| t.audit.len()).sum();
+    let bytes: u64 = teams
+        .values()
+        .flat_map(|t| &t.audit)
+        .map(TeamAudit::size)
+        .sum();
+    if entries <= max_entries && bytes <= max_bytes {
+        return 0;
+    }
+    let drop = crate::journal::excess(
+        teams.values().map(|t| {
+            t.audit
+                .iter()
+                .map(|e| (crate::journal::stamp_or(e.at_us, e.ts), e.size()))
+        }),
+        max_entries - max_entries / 10,
+        max_bytes - max_bytes / 10,
+    );
+    for (team, n) in teams.values_mut().zip(&drop) {
+        team.audit.drain(..*n);
+    }
+    let dropped = drop.iter().sum();
+    tracing::warn!(
+        alert = "team_audit_trimmed",
+        dropped,
+        "team audit logs at their limit: dropped the oldest entries"
+    );
+    dropped
 }
 
 type ApprovedDevices = HashMap<String, HashMap<String, HashSet<String>>>;
@@ -307,13 +374,37 @@ impl Team {
         self.member(account).map(|m| m.role)
     }
 
+    /// Whether this is `written`, or that with the oldest audit entries
+    /// trimmed since. Trimming goes over every team at any time, and must
+    /// not keep a change whose write failed from being undone.
+    fn is_but_for_trimming(&self, written: &Team) -> bool {
+        written.audit.ends_with(&self.audit) && {
+            let mut whole = self.clone();
+            whole.audit.clone_from(&written.audit);
+            whole == *written
+        }
+    }
+
     fn device(&self, account: &str, device: &str) -> Option<&TeamDevice> {
         self.devices
             .iter()
             .find(|d| d.account == account && d.device == device)
     }
 
-    fn log(&mut self, entry: TeamAudit) {
+    fn log(&mut self, mut entry: TeamAudit) {
+        entry.at_us = crate::journal::stamp();
+        crate::journal::clip(&mut entry.actor, AUDIT_FIELD_BYTES);
+        for text in [
+            &mut entry.device,
+            &mut entry.subject,
+            &mut entry.machine,
+            &mut entry.detail,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::journal::clip(text, AUDIT_FIELD_BYTES);
+        }
         self.audit.push(entry);
         let over = self.audit.len().saturating_sub(TEAM_AUDIT_LIMIT);
         if over > 0 {
@@ -419,6 +510,7 @@ impl Actor<'_> {
             subject: None,
             machine: None,
             detail: None,
+            at_us: 0,
         }
     }
 }
@@ -536,7 +628,7 @@ impl Teams {
     /// [`Teams::open`], reporting writes to `storage`.
     pub fn open_with(path: PathBuf, storage: std::sync::Arc<Storage>) -> std::io::Result<Self> {
         remove_stale_temps(&path)?;
-        let teams = match std::fs::read(&path) {
+        let teams: BTreeMap<String, Team> = match std::fs::read(&path) {
             Ok(raw) => {
                 let list: Vec<Team> = serde_json::from_slice(&raw)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -545,6 +637,9 @@ impl Teams {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e),
         };
+        for entry in teams.values().flat_map(|t| &t.audit) {
+            crate::journal::stamped(entry.at_us);
+        }
         Ok(Self {
             file: StateFile::new(Some(path), store::TEAMS, storage.clone()),
             state: Mutex::new(State { teams }),
@@ -593,7 +688,10 @@ impl Teams {
             Err(e) => {
                 let mut state = self.state.lock().expect("teams");
                 // Re-queued only if a later write may carry the change.
-                if c.undo.undo(&mut state.teams) && self.file.last_ok() {
+                let undone = c
+                    .undo
+                    .undo_where(&mut state.teams, Team::is_but_for_trimming);
+                if undone && self.file.last_ok() {
                     self.persist(&state).detach();
                 }
                 Err(TeamError::Storage(e.to_string()))
@@ -608,6 +706,7 @@ impl Teams {
         change: impl FnOnce(&mut Team) -> Result<T, TeamError>,
     ) -> Result<(T, Committed), TeamError> {
         let mut state = self.state.lock().expect("teams");
+        bound_audit(&mut state.teams, TEAMS_AUDIT_ENTRIES, TEAMS_AUDIT_BYTES);
         let team = state.teams.get(id).ok_or_else(no_team)?;
         let mut next = team.clone();
         let out = change(&mut next)?;
@@ -710,6 +809,7 @@ impl Teams {
         let name = clean_name(name)?;
         let (committed, team) = {
             let mut state = self.state.lock().expect("teams");
+            bound_audit(&mut state.teams, TEAMS_AUDIT_ENTRIES, TEAMS_AUDIT_BYTES);
             let owned = state
                 .teams
                 .values()
@@ -1039,6 +1139,7 @@ impl Teams {
                                 detail: Some(
                                     "the owner's account was deleted; ownership passed on".into(),
                                 ),
+                                at_us: 0,
                             };
                             team.log(e);
                         }
@@ -1054,6 +1155,7 @@ impl Teams {
                         subject: None,
                         machine: None,
                         detail: Some("account deleted".into()),
+                        at_us: 0,
                     });
                 }
                 team.devices.retain(|d| d.account != account);
@@ -1138,9 +1240,10 @@ impl Teams {
             t.audit.drain(..n);
             dropped += n;
         }
-        if dropped > 0 {
-            // Queued, not awaited (an hourly sweep): a failed write is
-            // counted (store `teams`) and the next write saves the trim.
+        // Queued, not awaited (an hourly sweep): a failed write is counted
+        // (store `teams`), and the next write, at the latest the next
+        // sweep's, saves the trim.
+        if dropped > 0 || !self.file.last_ok() {
             state.teams = next;
             self.persist(&state).detach();
         }
@@ -1551,6 +1654,7 @@ impl Teams {
                     subject: None,
                     machine: Some(machine.to_owned()),
                     detail: Some("the machine was removed from the relay".into()),
+                    at_us: 0,
                 });
                 changed = true;
             }
@@ -1763,17 +1867,7 @@ impl Teams {
     fn should_log_open(&self, key: &str) -> bool {
         let now = now_secs();
         let mut opened = self.opened.lock().expect("opened");
-        if opened
-            .get(key)
-            .is_some_and(|last| now.saturating_sub(*last) < OPEN_AUDIT_INTERVAL_SECS)
-        {
-            return false;
-        }
-        if opened.len() > 10_000 {
-            opened.retain(|_, last| now.saturating_sub(*last) < OPEN_AUDIT_INTERVAL_SECS);
-        }
-        opened.insert(key.to_owned(), now);
-        true
+        crate::journal::throttle(&mut opened, key, now, OPEN_AUDIT_INTERVAL_SECS, MAX_OPENED)
     }
 
     /// Records a member device opening a team machine (throttled).
@@ -1846,6 +1940,110 @@ mod tests {
             meta: BTreeMap::new(),
             hidden_for: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_change_is_undone_although_its_teams_audit_was_trimmed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teams.json");
+        let teams = Teams::open(path.clone()).unwrap();
+        let ada = who("ada", "ada@x.io");
+        let actor = Actor {
+            who: &ada,
+            device: None,
+        };
+        let id = teams.create(&actor, "before").await.unwrap().id;
+        // The write fails: a directory is in the file's place.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let stall = teams.file.stall();
+        let (_, change) = teams
+            .apply(&id, |t| {
+                t.name = "after".into();
+                t.log(actor.entry("team_renamed"));
+                Ok(())
+            })
+            .unwrap();
+        // Meanwhile a change of any team trims every team's log.
+        {
+            let mut state = teams.state.lock().unwrap();
+            assert_eq!(bound_audit(&mut state.teams, 1, 1 << 20), 1);
+            assert_eq!(state.teams[&id].name, "after");
+        }
+        drop(stall);
+        assert!(teams.settle(change).await.is_err());
+        assert_eq!(teams.state.lock().unwrap().teams[&id].name, "before");
+    }
+
+    #[tokio::test]
+    async fn a_trim_whose_write_failed_is_saved_by_the_next_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teams.json");
+        let teams = Teams::open(path.clone()).unwrap();
+        let ada = who("ada", "ada@x.io");
+        let actor = Actor {
+            who: &ada,
+            device: None,
+        };
+        let id = teams.create(&actor, "t").await.unwrap().id;
+        teams
+            .state
+            .lock()
+            .unwrap()
+            .teams
+            .get_mut(&id)
+            .unwrap()
+            .audit[0]
+            .ts = 1;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        assert_eq!(teams.trim_audit(400), 1);
+        assert!(teams.file.flush_blocking(wait));
+        assert!(!teams.file.last_ok());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(teams.trim_audit(400), 0);
+        assert!(teams.file.flush_blocking(wait));
+        let saved = Teams::open(path).unwrap();
+        assert!(saved.state.lock().unwrap().teams[&id].audit.is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_logs_are_bounded_across_teams_oldest_first() {
+        let teams = Teams::in_memory();
+        let ada = who("ada", "ada@x.io");
+        let actor = Actor {
+            who: &ada,
+            device: None,
+        };
+        let a = teams.create(&actor, "a").await.unwrap().id;
+        let b = teams.create(&actor, "b").await.unwrap().id;
+        let mut state = teams.state.lock().unwrap().teams.clone();
+        for (id, from) in [(&a, 1_000u64), (&b, 1_050)] {
+            let log = &mut state.get_mut(id).unwrap().audit;
+            log.clear();
+            for n in 0..100 {
+                let mut e = actor.entry("machine_opened");
+                e.ts = from + n;
+                let line = serde_json::to_vec(&e).unwrap();
+                assert!(line.len() as u64 <= e.size());
+                log.push(e);
+            }
+        }
+        assert_eq!(bound_audit(&mut state, 200, 1 << 20), 0);
+        assert_eq!(bound_audit(&mut state, 100, 1 << 20), 110);
+        let times = |id: &String| -> Vec<u64> { state[id].audit.iter().map(|e| e.ts).collect() };
+        assert_eq!(times(&a).len() + times(&b).len(), 90);
+        assert_eq!(times(&a).last(), Some(&1_099));
+        assert_eq!(times(&b).last(), Some(&1_149));
+        assert!(times(&a)[0] >= 1_079 && times(&b)[0] >= 1_079);
+        assert!(bound_audit(&mut state, 100, 1_000) > 0);
+        let left: u64 = state
+            .values()
+            .flat_map(|t| &t.audit)
+            .map(TeamAudit::size)
+            .sum();
+        assert!(left <= 1_000);
     }
 
     #[tokio::test]

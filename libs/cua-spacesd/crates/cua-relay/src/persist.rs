@@ -28,6 +28,9 @@
 //!   append failed, which leaves the file short of what memory holds) the
 //!   writer refuses lines with [`NeedsRewrite`] until the store queues a
 //!   full snapshot, so the file never has a gap and memory stays bounded.
+//!   A journal that is history rather than state ([`StateFile::journal`])
+//!   also rotates at a fixed size (`crate::journal`), so it never needs a
+//!   rewrite to stay bounded.
 //! - **Durability is awaited, not blocked on.** Each change gets a
 //!   [`Durable`]: a future that resolves with the outcome of the write that
 //!   covers it. A request that must not answer before its change is on
@@ -225,6 +228,9 @@ impl Queue {
 
 struct Shared {
     path: Option<PathBuf>,
+    /// The file is a rotating journal (`crate::journal`) of segments of
+    /// this many bytes.
+    segment: Option<u64>,
     store: &'static str,
     storage: Arc<Storage>,
     /// Distinguishes this writer in [`Storage`]'s behind gauge.
@@ -290,9 +296,31 @@ impl StateFile {
     /// A file at `path` (`None`: nothing is written and every change is
     /// durable at once), reported to `storage` as `store`.
     pub fn new(path: Option<PathBuf>, store: &'static str, storage: Arc<Storage>) -> Self {
+        Self::build(path, None, store, storage)
+    }
+
+    /// [`Self::new`] for an append-only journal that rotates: it holds at
+    /// most two files of `segment` bytes (`crate::journal`), and
+    /// [`Self::replace`] replaces both.
+    pub fn journal(
+        path: Option<PathBuf>,
+        segment: u64,
+        store: &'static str,
+        storage: Arc<Storage>,
+    ) -> Self {
+        Self::build(path, Some(segment), store, storage)
+    }
+
+    fn build(
+        path: Option<PathBuf>,
+        segment: Option<u64>,
+        store: &'static str,
+        storage: Arc<Storage>,
+    ) -> Self {
         let persisted = path.is_some();
         let shared = Arc::new(Shared {
             path,
+            segment,
             store,
             storage: storage.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -490,10 +518,13 @@ fn run(shared: &Shared) {
         let wrote_snapshot = replace.is_some();
         let mut result: io::Result<()> = Ok(());
         if let Some(encode) = replace {
-            result = write_snapshot(&path, encode);
+            result = write_snapshot(&path, shared.segment, encode);
         }
         if result.is_ok() && !appends.is_empty() {
-            result = append_lines(&path, &appends);
+            result = match shared.segment {
+                Some(segment) => crate::journal::append_rotating(&path, &appends, segment),
+                None => crate::journal::append(&path, &appends),
+            };
         }
         let took = started.elapsed();
         shared.storage.record(shared.store, &result);
@@ -541,28 +572,12 @@ fn run(shared: &Shared) {
     }
 }
 
-fn write_snapshot(path: &std::path::Path, encode: Encode) -> io::Result<()> {
+fn write_snapshot(path: &std::path::Path, segment: Option<u64>, encode: Encode) -> io::Result<()> {
     std::fs::create_dir_all(crate::handover::dir_of(path))?;
-    crate::assertion::write_private_with(path, encode)
-}
-
-/// Appends `lines` and `fdatasync`s them; on a failure the file is cut
-/// back to where it was, so no torn line stays.
-fn append_lines(path: &std::path::Path, lines: &[u8]) -> io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.append(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    match segment {
+        Some(_) => crate::journal::replace(path, encode),
+        None => crate::assertion::write_private_with(path, encode),
     }
-    let mut file = options.open(path)?;
-    let before = file.metadata()?.len();
-    let written = file.write_all(lines).and_then(|()| file.sync_data());
-    if written.is_err() {
-        let _ = file.set_len(before);
-    }
-    written
 }
 
 /// The entries of a keyed map one change touched, with their values before
@@ -607,9 +622,20 @@ impl<K: Ord + Clone, V: PartialEq + Clone> MapUndo<K, V> {
     /// Puts back the old value of each entry that still holds what this
     /// change wrote. Returns whether anything was put back.
     pub fn undo(self, current: &mut BTreeMap<K, V>) -> bool {
+        self.undo_where(current, |now, written| now == written)
+    }
+
+    /// [`Self::undo`], `same(now, written)` saying whether an entry still
+    /// holds what this change wrote.
+    pub fn undo_where(self, current: &mut BTreeMap<K, V>, same: impl Fn(&V, &V) -> bool) -> bool {
         let mut undone = false;
         for (k, before, after) in self.0 {
-            if current.get(&k) != after.as_ref() {
+            let unchanged = match (current.get(&k), &after) {
+                (None, None) => true,
+                (Some(now), Some(written)) => same(now, written),
+                _ => false,
+            };
+            if !unchanged {
                 continue;
             }
             undone = true;
@@ -761,6 +787,26 @@ mod tests {
         assert!(st
             .metrics()
             .contains("cua_relay_state_journal_overflows_total{store=\"audit\"} 1"));
+    }
+
+    #[test]
+    fn a_rotating_journal_stays_within_two_segments_and_a_snapshot_replaces_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let rotated = crate::journal::rotated_path(&path);
+        let f = StateFile::journal(Some(path.clone()), 10, "audit", storage());
+        for l in [b"aaaa\n", b"bbbb\n", b"cccc\n", b"dddd\n", b"eeee\n"] {
+            f.append(l).unwrap().wait_blocking().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "cccc\ndddd\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "eeee\n");
+        f.replace(json("kept\n")).wait_blocking().unwrap();
+        assert!(!rotated.exists());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.ends_with("\nkept\n") && !text.contains("eeee"),
+            "{text}"
+        );
     }
 
     #[cfg(unix)]

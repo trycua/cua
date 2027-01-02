@@ -851,6 +851,60 @@ async fn a_failed_write_answers_500_and_the_same_call_again_finishes() {
     env.stop.cancel();
 }
 
+/// An audit log an earlier relay let grow past the limit is set aside at
+/// start. An erasure is never called complete while that file still names
+/// the account, and does everything else without waiting for it.
+#[tokio::test]
+async fn an_erase_is_complete_only_once_the_audit_file_set_aside_is_clean() {
+    use std::io::{Seek as _, Write as _};
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("machines.devices.json.audit.jsonl");
+    let mut f = std::fs::File::create(&log).unwrap();
+    for sub in [ADA, BOB] {
+        writeln!(f, "{{\"account\":\"{sub}\",\"ts\":1,\"kind\":\"old\"}}").unwrap();
+    }
+    f.seek(std::io::SeekFrom::Start(33 << 20)).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let relay = Relay::new(config(&issuer, dir.path(), Some(INTERNAL)));
+    let base = serve(&relay).await;
+    let acct = enroll_on(&base, &issuer, ADA).await;
+    let aside = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(".oversized-"))
+        .expect("set aside");
+
+    let mut complete = false;
+    for _ in 0..300 {
+        let (status, body) = erase_on(&base, ADA, &[ADA_EMAIL], Some(INTERNAL)).await;
+        // Whatever the answer, the account is out.
+        let r = reqwest::Client::new()
+            .get(format!("{base}/v1/devices"))
+            .bearer_auth(&acct.token)
+            .header(SESSION, &acct.session)
+            .send()
+            .await
+            .unwrap();
+        assert!(!r.status().is_success());
+        if status == StatusCode::OK {
+            assert_eq!(body["complete"], true);
+            complete = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["complete"], false);
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.starts_with("audit_archive"), "{detail}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(complete);
+    let raw = std::fs::read(&aside).unwrap();
+    let has = |name: &str| raw.windows(name.len()).any(|w| w == name.as_bytes());
+    assert!(!has(ADA) && has(BOB));
+}
+
 #[tokio::test]
 async fn an_erase_finished_by_a_second_call_still_knows_the_accounts_email() {
     let env = Env::start().await;

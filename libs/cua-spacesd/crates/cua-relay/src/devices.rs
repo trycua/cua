@@ -72,18 +72,19 @@
 //! machine token and is never enrolled as a client.
 //!
 //! Every enrollment change, device session and machine access is recorded
-//! in the account's audit log (bounded per account, appended to its own
-//! file next to the devices file; see [`AuditLog`]).
+//! in the account's audit log (bounded per account and for the whole relay,
+//! appended to its own file next to the devices file; see [`AuditLog`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::BufRead as _;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::assertion::{now_secs, remove_stale_temps, write_private, write_private_with};
+use crate::archive_erasure::ArchiveErasures;
+use crate::assertion::{now_secs, remove_stale_temps, write_private};
+use crate::journal;
 use crate::persist::{Durable, MapUndo, StateFile};
 use crate::storage::{store, Storage};
 
@@ -98,7 +99,22 @@ pub const DEVICE_ID_PREFIX: &str = "dev_";
 /// chattier account does not push older, still-relevant events out of
 /// range as quickly; export the full chain with `GET /v1/audit?format=jsonl`
 /// before it does either way).
+///
+/// Many accounts share [`AUDIT_TOTAL_ENTRIES`] and [`AUDIT_TOTAL_BYTES`],
+/// whichever is reached first, so an account may keep fewer.
 pub const AUDIT_LIMIT: usize = 5_000;
+/// Audit entries kept in memory for all accounts together. Past it the
+/// oldest go first, whosever they are.
+pub const AUDIT_TOTAL_ENTRIES: usize = 50_000;
+/// Bytes of audit entries (as JSON lines) kept in memory for all accounts
+/// together.
+pub const AUDIT_TOTAL_BYTES: u64 = 24 << 20;
+/// Size at which the audit log file rotates. The active file and the one
+/// before it are all there is on disk, so at most twice this. Larger than
+/// [`AUDIT_TOTAL_BYTES`], so one file alone holds what memory keeps.
+pub const AUDIT_SEGMENT_BYTES: u64 = 32 << 20;
+/// Longest text recorded in one field of an audit event; the rest is cut.
+const AUDIT_FIELD_BYTES: usize = 1_024;
 /// How long a one-time enrollment code is valid.
 pub const CODE_TTL_SECS: u64 = 600;
 /// Accepted clock skew of signed timestamps.
@@ -108,6 +124,25 @@ pub const PROOF_SKEW_SECS: u64 = 120;
 pub const ACCESS_AUDIT_INTERVAL_SECS: u64 = 600;
 /// Devices one account may register.
 pub const MAX_DEVICES_PER_ACCOUNT: usize = 64;
+/// Live device sessions one account may have. A new one past it ends the
+/// account's session closest to its end; that client opens another.
+pub const MAX_SESSIONS_PER_ACCOUNT: usize = 4_096;
+/// Live device sessions of all accounts together (same rule).
+pub const MAX_SESSIONS: usize = 100_000;
+/// Bytes of live device sessions (as journal lines) of all accounts.
+const MAX_SESSION_BYTES: u64 = 24 << 20;
+/// Most of the session journal (and of an earlier relay's session map) that
+/// is read at start.
+const SESSIONS_READ_BYTES: u64 = 64 << 20;
+/// Recorded accesses remembered to leave out repeats
+/// ([`DeviceStore::audit_throttled`]).
+const MAX_THROTTLED: usize = 50_000;
+/// Used device proofs remembered for one account (each for about four
+/// minutes). Past it that account's new ones are refused.
+const MAX_PROOFS_PER_ACCOUNT: usize = 2_048;
+/// Used device proofs of all accounts past which each account gets an equal
+/// share of this, so that no account can take the room of another.
+const MAX_PROOFS: usize = 100_000;
 
 /// Devices of one account waiting for an approval (a live one-time code)
 /// at once.
@@ -361,6 +396,24 @@ impl AuditEvent {
         Self::at(kind, now_secs())
     }
 
+    /// Cuts overlong fields: an entry's size is bounded whatever a caller
+    /// puts in one.
+    fn clipped(mut self) -> Self {
+        journal::clip(&mut self.kind, AUDIT_FIELD_BYTES);
+        for text in [
+            &mut self.device,
+            &mut self.machine,
+            &mut self.subject,
+            &mut self.detail,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            journal::clip(text, AUDIT_FIELD_BYTES);
+        }
+        self
+    }
+
     fn at(kind: &str, ts: u64) -> Self {
         Self {
             ts,
@@ -409,8 +462,8 @@ pub const AUDIT_GENESIS: &str = "00000000000000000000000000000000000000000000000
 /// on for anyone re-deriving it from the log file; producing a `mac` that
 /// still verifies needs the relay's own audit key, so a copy of the log
 /// file alone (a backup, a disk snapshot) cannot be edited undetectably.
-/// Retention still trims the oldest entries ([`AUDIT_LIMIT`], raised from
-/// an earlier 500): the oldest *retained* entry's own `hash`/`mac` are
+/// Retention still trims the oldest entries ([`AUDIT_LIMIT`] per account,
+/// [`AUDIT_TOTAL_ENTRIES`] and [`AUDIT_TOTAL_BYTES`] overall): the oldest *retained* entry's own `hash`/`mac` are
 /// still checked by [`DeviceStore::verify_audit_chain`], but nothing before
 /// it is, since it is gone.
 ///
@@ -442,6 +495,16 @@ pub struct AuditEntry {
     /// unmigrated pre-S9 entry.
     #[serde(default)]
     pub mac: String,
+    /// When it was recorded, in microseconds, later than every entry of any
+    /// account before it: the order in which the oldest go once all accounts
+    /// reach their limit. Not part of the chain. 0 for an entry of an
+    /// earlier relay.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub at_us: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl std::ops::Deref for AuditEntry {
@@ -480,6 +543,7 @@ fn chain_next(log: &[AuditEntry], event: AuditEvent, audit_key: &[u8; 32]) -> Au
         prev,
         hash,
         mac,
+        at_us: 0,
     }
 }
 
@@ -501,6 +565,29 @@ pub(crate) fn scrub(text: &str, account: &str, emails: &[String], with: &str) ->
     out
 }
 
+/// What an erased account is called in other accounts' logs.
+const ERASED_NAME: &str = "deleted account";
+
+/// Replaces `account` and `emails` in `event`'s fields by `with`. Returns
+/// whether it named them.
+fn scrub_event(event: &mut AuditEvent, account: &str, emails: &[String], with: &str) -> bool {
+    let mut changed = false;
+    for text in [
+        &mut event.device,
+        &mut event.machine,
+        &mut event.subject,
+        &mut event.detail,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let new = scrub(text, account, emails, with);
+        changed |= new != *text;
+        *text = new;
+    }
+    changed
+}
+
 /// Replaces `account` and `emails` in the entries of `log` that name them
 /// with "deleted account", then re-chains the log from the first changed
 /// entry (same `seq`, new `prev`, `hash` and `mac` under `audit_key`), so it
@@ -512,30 +599,10 @@ fn rewrite_audit(
     emails: &[String],
     audit_key: &[u8; 32],
 ) -> usize {
-    const GONE: &str = "deleted account";
-    let fix = |f: &mut Option<String>| -> bool {
-        match f {
-            Some(v) => {
-                let n = scrub(v, account, emails, GONE);
-                let changed = n != *v;
-                *v = n;
-                changed
-            }
-            None => false,
-        }
-    };
     let mut first = None;
     let mut changed = 0;
     for (i, e) in log.iter_mut().enumerate() {
-        let ev = &mut e.event;
-        let hit = [
-            fix(&mut ev.device),
-            fix(&mut ev.machine),
-            fix(&mut ev.subject),
-            fix(&mut ev.detail),
-        ]
-        .contains(&true);
-        if hit {
+        if scrub_event(&mut e.event, account, emails, ERASED_NAME) {
             changed += 1;
             first.get_or_insert(i);
         }
@@ -697,7 +764,62 @@ struct StoredState {
     #[serde(default)]
     requests: BTreeMap<String, PairingRequest>,
     #[serde(default)]
-    audit: BTreeMap<String, Vec<AuditEntry>>,
+    audit: LegacyAudit,
+}
+
+/// The audit logs inside an earlier relay's devices file, read entry by
+/// entry into a bounded [`AuditLog`].
+#[derive(Debug, Default)]
+struct LegacyAudit(Option<AuditLog>);
+
+impl<'de> Deserialize<'de> for LegacyAudit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+
+        struct Accounts;
+        impl<'de> Visitor<'de> for Accounts {
+            type Value = AuditLog;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of audit logs")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AuditLog, A::Error> {
+                let mut audit = AuditLog::in_memory();
+                while let Some(account) = map.next_key::<String>()? {
+                    map.next_value_seed(Entries {
+                        account: &account,
+                        audit: &mut audit,
+                    })?;
+                }
+                Ok(audit)
+            }
+        }
+
+        struct Entries<'a> {
+            account: &'a str,
+            audit: &'a mut AuditLog,
+        }
+        impl<'de> DeserializeSeed<'de> for Entries<'_> {
+            type Value = ();
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+                deserializer.deserialize_seq(self)
+            }
+        }
+        impl<'de> Visitor<'de> for Entries<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of audit entries")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while let Some(entry) = seq.next_element::<AuditEntry>()? {
+                    self.audit.insert(self.account, entry);
+                }
+                Ok(())
+            }
+        }
+
+        let audit = deserializer.deserialize_map(Accounts)?;
+        Ok(Self((audit.entries > 0).then_some(audit)))
+    }
 }
 
 /// The live device sessions are kept in the devices file's path plus this
@@ -717,10 +839,6 @@ const SESSIONS_COMPACT_SLACK: usize = 4_096;
 /// The audit log file is the devices file's path plus this suffix.
 pub const AUDIT_FILE_SUFFIX: &str = ".audit.jsonl";
 
-/// Lines the audit log file may hold beyond the retained entries (trimmed
-/// ones) before it is rewritten with only the retained ones.
-const AUDIT_COMPACT_SLACK: usize = 50_000;
-
 /// One line of the audit log file.
 #[derive(Serialize)]
 struct AuditLineOut<'a> {
@@ -737,22 +855,53 @@ struct AuditLineIn {
     entry: AuditEntry,
 }
 
-/// Every account's audit log: the last [`AUDIT_LIMIT`] entries per account
-/// in memory and, for a persisted store, an append-only file of one JSON
-/// line per entry (`{"account": ..., <entry>}`). Recording an event appends
-/// one line; the file is rewritten (atomically, streamed) only when trimmed
-/// entries make up more than [`AUDIT_COMPACT_SLACK`] of its lines, or at
-/// startup after a torn final line.
+/// How much of the audit log is kept, all accounts together.
+#[derive(Debug, Clone, Copy)]
+struct AuditLimits {
+    /// Entries in memory.
+    entries: usize,
+    /// Bytes of entries in memory, as [`AuditLog::size`] counts them.
+    bytes: u64,
+    /// Bytes of each of the two files.
+    segment: u64,
+}
+
+impl Default for AuditLimits {
+    fn default() -> Self {
+        Self {
+            entries: AUDIT_TOTAL_ENTRIES,
+            bytes: AUDIT_TOTAL_BYTES,
+            segment: AUDIT_SEGMENT_BYTES,
+        }
+    }
+}
+
+/// Every account's audit log: in memory the last [`AUDIT_LIMIT`] entries per
+/// account, within [`AuditLimits`] for all of them together, and, for a
+/// persisted store, an append-only journal of one JSON line per entry
+/// (`{"account": ..., <entry>}`).
+///
+/// Recording an event appends one line. The journal rotates at a fixed size
+/// (`crate::journal`): it takes at most two segments on disk, and trimming
+/// memory never rewrites it. What memory keeps replaces it only when lines
+/// must leave it (an erased account, entries past their age) or after a
+/// failed write or an unreadable line; that is bounded by
+/// [`AuditLimits::bytes`], not by how much was ever recorded.
 #[derive(Debug, Default)]
 struct AuditLog {
-    /// The file (written by [`DeviceStore::audit_file`] once open).
+    /// The active file (written by [`DeviceStore::audit_file`]).
     path: Option<PathBuf>,
     logs: BTreeMap<String, Vec<AuditEntry>>,
+    limits: AuditLimits,
     /// Entries in `logs`.
-    retained: usize,
-    /// Lines in the file.
-    lines: usize,
-    compact_slack: usize,
+    entries: usize,
+    /// Their [`Self::size`].
+    bytes: u64,
+    /// Time of the oldest entry the files hold once everything queued is
+    /// written: memory can have trimmed entries that are still on disk and
+    /// expire there. After a failed write the files may hold older ones
+    /// ([`StateFile::last_ok`] tells).
+    oldest_on_disk: Option<u64>,
 }
 
 impl AuditLog {
@@ -760,12 +909,45 @@ impl AuditLog {
         PathBuf::from(format!("{}{AUDIT_FILE_SUFFIX}", devices_path.display()))
     }
 
+    fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// Bytes of `entry`'s line, never less than it really takes: the fixed
+    /// parts (names, punctuation and three 20-digit numbers are 185 bytes)
+    /// plus its texts.
+    fn size(account: &str, entry: &AuditEntry) -> u64 {
+        let e = &entry.event;
+        let texts = [&e.device, &e.machine, &e.subject, &e.detail]
+            .into_iter()
+            .flatten()
+            .map(|t| journal::json_len(t))
+            .sum::<usize>();
+        (190 + journal::json_len(account)
+            + journal::json_len(&e.kind)
+            + texts
+            + entry.prev.len()
+            + entry.hash.len()
+            + entry.mac.len()) as u64
+    }
+
+    /// Counts `entries` and `bytes` again after a change to many entries.
+    fn recount(&mut self) {
+        self.logs.retain(|_, log| !log.is_empty());
+        self.entries = self.logs.values().map(Vec::len).sum();
+        self.bytes = self
+            .logs
+            .iter()
+            .flat_map(|(account, log)| log.iter().map(move |e| Self::size(account, e)))
+            .sum();
+    }
+
     /// Drops every entry recorded before `cutoff` (Unix seconds), oldest
-    /// first, and rewrites the file without them. Like count trimming this
-    /// only removes a prefix, so the retained chain still verifies (its
-    /// first entry's own `hash`/`mac` are checked, nothing before it). An
-    /// account whose whole log expires starts again at `seq` 1 on its next
-    /// event. Returns how many entries were dropped.
+    /// first. Like count trimming this only removes a prefix, so the
+    /// retained chain still verifies (its first entry's own `hash`/`mac` are
+    /// checked, nothing before it). An account whose whole log expires
+    /// starts again at `seq` 1 on its next event. Returns how many entries
+    /// were dropped.
     fn trim_before(&mut self, cutoff: u64) -> usize {
         let mut dropped = 0;
         for log in self.logs.values_mut() {
@@ -774,70 +956,96 @@ impl AuditLog {
             dropped += n;
         }
         if dropped > 0 {
-            self.logs.retain(|_, log| !log.is_empty());
-            self.retained -= dropped;
+            self.recount();
         }
         dropped
     }
 
-    fn in_memory() -> Self {
-        Self {
-            compact_slack: AUDIT_COMPACT_SLACK,
-            ..Self::default()
-        }
-    }
-
-    /// Loads the log file at `path` (empty when missing). A line that does
-    /// not parse (a write torn by a crash) is dropped and the file is
-    /// rewritten without it.
-    fn load(path: PathBuf) -> std::io::Result<Self> {
+    /// Loads the journal at `path` (empty when missing), reading at most its
+    /// two segments, or the end of an oversized file an earlier relay left,
+    /// which is moved aside. Memory stays within `limits` throughout.
+    fn load(path: PathBuf, limits: AuditLimits) -> std::io::Result<(Self, journal::Loaded)> {
         let mut log = Self {
-            path: Some(path),
-            ..Self::in_memory()
+            limits,
+            ..Self::default()
         };
-        let path = log.path.clone().expect("path");
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(log),
-            Err(e) => return Err(e),
-        };
-        let mut reader = std::io::BufReader::new(file);
-        let mut line = Vec::new();
-        let mut dropped = 0usize;
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+        let loaded = journal::load(&path, limits.segment, limits.bytes, &mut |line: &[u8]| {
+            match serde_json::from_slice::<AuditLineIn>(line) {
+                Ok(l) => {
+                    journal::stamped(l.entry.at_us);
+                    log.insert(&l.account, l.entry);
+                    true
+                }
+                Err(_) => false,
             }
-            let complete = line.last() == Some(&b'\n');
-            let body = line.strip_suffix(b"\n").unwrap_or(&line);
-            if body.is_empty() {
-                continue;
-            }
-            log.lines += 1;
-            match serde_json::from_slice::<AuditLineIn>(body) {
-                Ok(parsed) if complete => log.insert(parsed.account, parsed.entry),
-                _ => dropped += 1,
-            }
+        })?;
+        if loaded.unreadable > 0 {
+            tracing::warn!(
+                path = %path.display(),
+                dropped = loaded.unreadable,
+                "dropped unreadable audit log lines"
+            );
         }
-        if dropped > 0 {
-            tracing::warn!(path = %path.display(), dropped, "dropped unreadable audit log lines");
-            log.compact()?;
-        }
-        Ok(log)
+        log.path = Some(path);
+        Ok((log, loaded))
     }
 
     /// Adds an already chained entry, trimming the account to
-    /// [`AUDIT_LIMIT`].
-    fn insert(&mut self, account: String, entry: AuditEntry) {
-        let log = self.logs.entry(account).or_default();
+    /// [`AUDIT_LIMIT`] and everything to [`AuditLimits`].
+    fn insert(&mut self, account: &str, entry: AuditEntry) {
+        self.note_on_disk(entry.event.ts);
+        let size = Self::size(account, &entry);
+        if !self.logs.contains_key(account) {
+            self.logs.insert(account.to_owned(), Vec::new());
+        }
+        let log = self.logs.get_mut(account).expect("just inserted");
+        if entry.seq == 1 && entry.prev == AUDIT_GENESIS && !log.is_empty() {
+            // All of the account's entries had left memory, so its chain
+            // began anew. Read back from disk, the earlier ones are not
+            // part of it.
+            let gone: u64 = log.iter().map(|e| Self::size(account, e)).sum();
+            self.entries -= log.len();
+            self.bytes -= gone;
+            log.clear();
+        }
         log.push(entry);
-        self.retained += 1;
+        self.entries += 1;
+        self.bytes += size;
         if log.len() > AUDIT_LIMIT {
             let excess = log.len() - AUDIT_LIMIT;
-            log.drain(..excess);
-            self.retained -= excess;
+            let gone: u64 = log.drain(..excess).map(|e| Self::size(account, &e)).sum();
+            self.entries -= excess;
+            self.bytes -= gone;
         }
+        if self.entries > self.limits.entries || self.bytes > self.limits.bytes {
+            self.evict();
+        }
+    }
+
+    /// Drops the oldest entries of all accounts until a tenth of the limits
+    /// is free, so that this pass over every entry is rare.
+    fn evict(&mut self) {
+        let sizes = self.logs.iter().map(|(account, log)| {
+            log.iter().map(move |e| {
+                (
+                    journal::stamp_or(e.at_us, e.event.ts),
+                    Self::size(account, e),
+                )
+            })
+        });
+        let drop = journal::excess(
+            sizes,
+            self.limits.entries - self.limits.entries / 10,
+            self.limits.bytes - self.limits.bytes / 10,
+        );
+        for (log, n) in self.logs.values_mut().zip(drop) {
+            log.drain(..n);
+        }
+        self.recount();
+    }
+
+    fn note_on_disk(&mut self, ts: u64) {
+        self.oldest_on_disk = Some(self.oldest_on_disk.map_or(ts, |t| t.min(ts)));
     }
 
     /// Chains `event` onto `account`'s log. Returns the line to append to
@@ -849,62 +1057,121 @@ impl AuditLog {
         event: AuditEvent,
         audit_key: &[u8; 32],
     ) -> std::io::Result<Option<Vec<u8>>> {
-        let entry = chain_next(
+        let mut entry = chain_next(
             self.logs.get(account).map(Vec::as_slice).unwrap_or(&[]),
-            event,
+            event.clipped(),
             audit_key,
         );
+        entry.at_us = journal::stamp();
         let mut line = None;
         if self.path.is_some() {
             let mut l = serde_json::to_vec(&AuditLineOut {
                 account,
                 entry: &entry,
             })?;
+            if l.len() > journal::MAX_LINE_BYTES {
+                return Err(std::io::Error::other("audit entry too long"));
+            }
             l.push(b'\n');
-            self.lines += 1;
             line = Some(l);
         }
-        self.insert(account.to_owned(), entry);
+        self.insert(account, entry);
         Ok(line)
     }
 
-    /// The file holds enough dropped lines to be rewritten.
-    fn needs_compaction(&self) -> bool {
-        self.lines > self.retained.saturating_add(self.compact_slack)
-    }
-
-    /// Writes the retained entries as journal lines.
-    fn write_entries(
-        out: &mut dyn std::io::Write,
-        logs: &BTreeMap<String, Vec<AuditEntry>>,
-    ) -> std::io::Result<()> {
-        for (account, entries) in logs {
-            for entry in entries {
-                serde_json::to_writer(&mut *out, &AuditLineOut { account, entry })?;
-                out.write_all(b"\n")?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The whole file as it should be now, for the writer thread (the
+    /// The whole journal as it should be now, for the writer thread (the
     /// retained entries are copied: the lock is not held while it writes).
     fn snapshot(&mut self) -> impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send {
-        self.lines = self.retained;
         let logs = self.logs.clone();
-        move |out| Self::write_entries(out, &logs)
+        self.oldest_on_disk = logs.values().flatten().map(|e| e.event.ts).min();
+        move |out| {
+            for (account, entries) in &logs {
+                for entry in entries {
+                    serde_json::to_writer(&mut *out, &AuditLineOut { account, entry })?;
+                    out.write_all(b"\n")?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Takes one account out of lines of an audit log file that was set aside
+/// ([`crate::archive_erasure`]): its own lines are blanked, and other
+/// accounts' lines that name it say "deleted account".
+pub(crate) struct LineEraser {
+    account: String,
+    emails: Vec<String>,
+    /// How the account's own lines start.
+    own: Vec<u8>,
+    /// What a line that concerns the account contains, in lower case.
+    needles: Vec<Vec<u8>>,
+}
+
+impl LineEraser {
+    pub(crate) fn new(account: &str, emails: &[String]) -> std::io::Result<Self> {
+        let quoted = |s: &str| serde_json::to_string(s).map(String::into_bytes);
+        let mut own = b"{\"account\":".to_vec();
+        own.extend(quoted(account)?);
+        own.push(b',');
+        let mut needles = Vec::new();
+        for name in std::iter::once(account).chain(emails.iter().map(String::as_str)) {
+            let q = quoted(name)?.to_ascii_lowercase();
+            if q.len() > 2 {
+                needles.push(q[1..q.len() - 1].to_vec());
+            }
+        }
+        Ok(Self {
+            account: account.to_owned(),
+            emails: emails.to_vec(),
+            own,
+            needles,
+        })
     }
 
-    /// Rewrites the file with only the retained entries, now (at load,
-    /// before the writer thread runs).
-    fn compact(&mut self) -> std::io::Result<()> {
-        let Some(path) = self.path.clone() else {
-            return Ok(());
+    /// Bytes of the longest text [`Self::names`] looks for.
+    pub(crate) fn longest(&self) -> usize {
+        self.needles.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
+    /// Whether `bytes`, a line or a piece of one, name the account.
+    pub(crate) fn names(&self, bytes: &[u8]) -> bool {
+        let bytes = bytes.to_ascii_lowercase();
+        self.needles
+            .iter()
+            .any(|n| bytes.windows(n.len()).any(|w| w[0] == n[0] && w == &n[..]))
+    }
+
+    /// What to put in `line`'s place, never longer; `None` to leave it.
+    pub(crate) fn edit(&self, line: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+        if line.starts_with(&self.own) {
+            return Ok(Some(Vec::new()));
+        }
+        if !self.names(line) {
+            return Ok(None);
+        }
+        let Ok(parsed) = serde_json::from_slice::<AuditLineIn>(line) else {
+            // Torn: nothing in it can be used, and it names the account.
+            return Ok(Some(Vec::new()));
         };
-        let logs = &self.logs;
-        write_private_with(&path, |out| Self::write_entries(out, logs))?;
-        self.lines = self.retained;
-        Ok(())
+        if parsed.account == self.account {
+            return Ok(Some(Vec::new()));
+        }
+        // The long form unless it does not fit where the name was.
+        for with in [ERASED_NAME, "-"] {
+            let mut entry = parsed.entry.clone();
+            if !scrub_event(&mut entry.event, &self.account, &self.emails, with) {
+                return Ok(None); // Only looked like it (part of a hash).
+            }
+            let new = serde_json::to_vec(&AuditLineOut {
+                account: &parsed.account,
+                entry: &entry,
+            })?;
+            if new.len() <= line.len() {
+                return Ok(Some(new));
+            }
+        }
+        Ok(Some(Vec::new()))
     }
 }
 
@@ -932,8 +1199,9 @@ enum SessionLine {
 /// The live sessions' journal: opening or ending a session appends one
 /// line (fsynced); the file is rewritten (streamed, atomic) with only the
 /// live sessions once it holds [`SESSIONS_COMPACT_SLACK`] lines more than
-/// twice their number. Losing it only costs clients a new session, and a
-/// session of a device that is no longer enrolled is refused regardless.
+/// twice their number, which [`bound_sessions`] limits. Losing it only costs
+/// clients a new session, and a session of a device that is no longer
+/// enrolled is refused regardless.
 #[derive(Debug)]
 struct SessionLog {
     path: Option<PathBuf>,
@@ -951,65 +1219,137 @@ impl Default for SessionLog {
     }
 }
 
+/// Ends the sessions past the limits, the ones closest to their end first:
+/// those of `account` past [`MAX_SESSIONS_PER_ACCOUNT`], and anyone's past
+/// `max` sessions or `max_bytes` bytes. Returns the token hashes that went.
+fn bound_sessions(
+    sessions: &mut HashMap<String, Session>,
+    account: Option<&str>,
+    max: usize,
+    max_bytes: u64,
+) -> Vec<String> {
+    let mut ended = Vec::new();
+    if let Some(account) = account {
+        let mut own: Vec<(u64, String)> = sessions
+            .iter()
+            .filter(|(_, s)| s.account == account)
+            .map(|(h, s)| (s.expires, h.clone()))
+            .collect();
+        if own.len() > MAX_SESSIONS_PER_ACCOUNT {
+            own.sort();
+            own.truncate(own.len() - MAX_SESSIONS_PER_ACCOUNT);
+            ended.extend(own.into_iter().map(|(_, h)| h));
+            for h in &ended {
+                sessions.remove(h);
+            }
+        }
+    }
+    // `{"open":"","account":"","device":"","expires":}` and a number.
+    let size = |h: &str, s: &Session| {
+        (72 + h.len() + journal::json_len(&s.account) + journal::json_len(&s.device)) as u64
+    };
+    let mut bytes: u64 = sessions.iter().map(|(h, s)| size(h, s)).sum();
+    if sessions.len() > max || bytes > max_bytes {
+        let mut all: Vec<(u64, String)> = sessions
+            .iter()
+            .map(|(h, s)| (s.expires, h.clone()))
+            .collect();
+        all.sort();
+        // A tenth more than needed, so that this is rare.
+        let (max, max_bytes) = (max - max / 10, max_bytes - max_bytes / 10);
+        for (_, h) in all {
+            if sessions.len() <= max && bytes <= max_bytes {
+                break;
+            }
+            if let Some(s) = sessions.remove(&h) {
+                bytes -= size(&h, &s);
+                ended.push(h);
+            }
+        }
+        tracing::warn!(
+            alert = "device_sessions_full",
+            ended = ended.len(),
+            live = sessions.len(),
+            "too many live device sessions: ended the ones closest to their end"
+        );
+    }
+    ended
+}
+
+/// The session journal as read at start.
+struct LoadedSessions {
+    log: SessionLog,
+    live: HashMap<String, Session>,
+    /// The journal must be written anew from `live`.
+    rewrite: bool,
+    /// The map an earlier relay kept, to remove once that is done.
+    legacy: Option<PathBuf>,
+}
+
 impl SessionLog {
     /// Loads the journal at `path` (and, once, the map an earlier relay
-    /// kept at `legacy`), without the sessions expired by `now`. A line
-    /// that does not parse (a torn write) is skipped and the journal is
-    /// rewritten.
+    /// kept at `legacy`), without the sessions expired by `now`: at most the
+    /// last `window` bytes of it, so sessions opened before those ask for a
+    /// new one.
     fn load(
         path: PathBuf,
-        legacy: &Path,
+        legacy: PathBuf,
         now: u64,
-    ) -> std::io::Result<(Self, HashMap<String, Session>)> {
-        let mut log = Self {
-            path: Some(path.clone()),
-            ..Self::default()
-        };
-        let mut sessions: HashMap<String, Session> = match std::fs::read(legacy) {
-            // An unreadable file only costs clients a new session.
-            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        window: u64,
+    ) -> std::io::Result<LoadedSessions> {
+        let legacy_len = match std::fs::metadata(&legacy) {
+            Ok(m) => Some(m.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let had_legacy = legacy.exists();
-        let mut torn = false;
-        match std::fs::File::open(&path) {
-            Ok(file) => {
-                let mut reader = std::io::BufReader::new(file);
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    if reader.read_until(b'\n', &mut line)? == 0 {
-                        break;
+        // The map is older than the whole journal. When the journal's start is
+        // not read, the line that ended one of the map's sessions may be
+        // there, and the map alone would bring that session back.
+        let whole_journal = match std::fs::metadata(&path) {
+            Ok(m) => m.len() <= window,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        };
+        let mut live: HashMap<String, Session> = match legacy_len {
+            // An unreadable file only costs clients a new session, and so
+            // does one too large to hold.
+            Some(n) if n <= window && whole_journal => {
+                serde_json::from_slice(&std::fs::read(&legacy)?).unwrap_or_default()
+            }
+            _ => HashMap::new(),
+        };
+        let mut lines = 0;
+        let loaded = journal::read_tail(&path, window, &mut |line: &[u8]| {
+            lines += 1;
+            match serde_json::from_slice::<SessionLine>(line) {
+                Ok(SessionLine::Open { open, session }) => {
+                    if session.expires > now {
+                        live.insert(open, session);
                     }
-                    let complete = line.last() == Some(&b'\n');
-                    let body = line.strip_suffix(b"\n").unwrap_or(&line);
-                    if body.is_empty() {
-                        continue;
-                    }
-                    log.lines += 1;
-                    match serde_json::from_slice::<SessionLine>(body) {
-                        Ok(SessionLine::Open { open, session }) if complete => {
-                            sessions.insert(open, session);
-                        }
-                        Ok(SessionLine::End { end }) if complete => {
-                            sessions.remove(&end);
-                        }
-                        _ => torn = true,
-                    }
+                    true
                 }
+                Ok(SessionLine::End { end }) => {
+                    live.remove(&end);
+                    true
+                }
+                Err(_) => false,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        sessions.retain(|_, s| s.expires > now);
-        if torn || had_legacy {
-            log.compact(&sessions)?;
-            if had_legacy {
-                std::fs::remove_file(legacy)?;
-            }
-        }
-        Ok((log, sessions))
+        })?;
+        live.retain(|_, s| s.expires > now);
+        let ended = bound_sessions(&mut live, None, MAX_SESSIONS, MAX_SESSION_BYTES);
+        Ok(LoadedSessions {
+            log: Self {
+                path: Some(path),
+                lines,
+                ..Self::default()
+            },
+            rewrite: loaded.rewrite
+                || loaded.bytes >= window
+                || legacy_len.is_some()
+                || !ended.is_empty(),
+            live,
+            legacy: legacy_len.map(|_| legacy),
+        })
     }
 
     /// The journal lines for `lines` (empty in memory).
@@ -1055,16 +1395,6 @@ impl SessionLog {
         move |out| Self::write_live(out, &live)
     }
 
-    /// Rewrites the journal with only `live`, now (at load).
-    fn compact(&mut self, live: &HashMap<String, Session>) -> std::io::Result<()> {
-        let Some(path) = self.path.clone() else {
-            return Ok(());
-        };
-        write_private_with(&path, |out| Self::write_live(out, live))?;
-        self.lines = live.len();
-        Ok(())
-    }
-
     fn needs_compaction(&self, live: usize) -> bool {
         self.path.is_some() && self.lines > live.saturating_mul(2) + self.compact_slack
     }
@@ -1108,6 +1438,8 @@ pub enum DeviceError {
     Denied,
     /// 409.
     Conflict(String),
+    /// 429: the account used too many device proofs in the last minutes.
+    TooManyProofs,
     /// 500.
     Storage(String),
 }
@@ -1133,6 +1465,9 @@ impl std::fmt::Display for DeviceError {
             ),
             Self::SelfApproval => f.write_str("a device cannot decide its own pairing request"),
             Self::Denied => f.write_str("This pairing request was denied."),
+            Self::TooManyProofs => f.write_str(
+                "too many device sign-ins from this account; try again in a few minutes",
+            ),
         }
     }
 }
@@ -1285,6 +1620,8 @@ pub struct DeviceStore {
     file: StateFile,
     /// The audit log journal.
     audit_file: StateFile,
+    /// Erased accounts to take out of audit files that were set aside.
+    archives: ArchiveErasures,
     /// The session journal.
     sessions_file: StateFile,
     policy: DevicePolicy,
@@ -1292,8 +1629,8 @@ pub struct DeviceStore {
     /// Live sessions by the SHA-256 of their token (never the token), and
     /// their journal (`<devices>`[`SESSIONS_FILE_SUFFIX`]).
     sessions: Mutex<(HashMap<String, Session>, SessionLog)>,
-    /// Signed timestamps already used (replay guard), with their expiry.
-    proofs: Mutex<HashMap<String, u64>>,
+    /// Signed timestamps already used (replay guard).
+    proofs: Mutex<Proofs>,
     /// Last recorded access per (account, actor, machine).
     throttle: Mutex<HashMap<String, u64>>,
     /// HMAC key for the audit hash chain (S9): random per process for an
@@ -1307,6 +1644,75 @@ pub struct DeviceStore {
     /// Tests: pinned Unix-seconds clock so expiry never races wall time.
     #[cfg(test)]
     clock: Mutex<Option<u64>>,
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    out
+}
+
+/// A proof whose signature and time are right, not yet marked as used: the
+/// hash it is remembered by.
+#[must_use = "a proof that is not recorded can be used again"]
+#[derive(Clone, Copy)]
+struct Proof([u8; 32]);
+
+/// The device proofs used within the time their timestamp is accepted. Only
+/// proofs of devices that passed every other check get in. They are never
+/// forgotten early, since a forgotten one could be replayed: an account that
+/// uses too many is refused more, and only that account.
+#[derive(Debug, Default)]
+struct Proofs {
+    used: HashSet<[u8; 32]>,
+    /// How many of them each account used, by the hash of its id.
+    by_account: HashMap<[u8; 32], usize>,
+    /// When each can be forgotten, its account and itself, oldest first.
+    /// Recording one drops those that are due, so expiry costs each proof
+    /// once and never a pass over all of them.
+    expiry: VecDeque<(u64, [u8; 32], [u8; 32])>,
+}
+
+impl Proofs {
+    /// Marks `proof` as used by `account` at `now`; an error if it was
+    /// already, or if the account is at its limit.
+    fn record(
+        &mut self,
+        account: &str,
+        proof: Proof,
+        now: u64,
+        per_account: usize,
+        total: usize,
+    ) -> Result<(), DeviceError> {
+        while let Some((due, who, used)) = self.expiry.front().copied() {
+            if due > now {
+                break;
+            }
+            self.expiry.pop_front();
+            self.used.remove(&used);
+            if let Some(n) = self.by_account.get_mut(&who) {
+                *n -= 1;
+                if *n == 0 {
+                    self.by_account.remove(&who);
+                }
+            }
+        }
+        if self.used.contains(&proof.0) {
+            return Err(DeviceError::Proof(PROOF_REPLAYED.into()));
+        }
+        let who = sha256(account.as_bytes());
+        let own = self.by_account.get(&who).copied().unwrap_or(0);
+        let accounts = self.by_account.len() + usize::from(own == 0);
+        let share = (total / accounts).max(1);
+        if own >= per_account || (self.used.len() >= total && own >= share) {
+            return Err(DeviceError::TooManyProofs);
+        }
+        self.used.insert(proof.0);
+        *self.by_account.entry(who).or_default() += 1;
+        self.expiry
+            .push_back((now + 2 * PROOF_SKEW_SECS + 1, who, proof.0));
+        Ok(())
+    }
 }
 
 fn random_audit_key() -> [u8; 32] {
@@ -1462,13 +1868,25 @@ impl DeviceStore {
         audit: AuditLog,
         storage: Arc<Storage>,
     ) -> Self {
+        let segment = audit.limits.segment;
         let sibling = |suffix: &str| {
             path.as_ref()
                 .map(|p| PathBuf::from(format!("{}{suffix}", p.display())))
         };
         Self {
             file: StateFile::new(path.clone(), store::DEVICES, storage.clone()),
-            audit_file: StateFile::new(sibling(AUDIT_FILE_SUFFIX), store::AUDIT, storage.clone()),
+            audit_file: StateFile::journal(
+                sibling(AUDIT_FILE_SUFFIX),
+                segment,
+                store::AUDIT,
+                storage.clone(),
+            ),
+            archives: ArchiveErasures::open(
+                sibling(crate::archive_erasure::FILE_SUFFIX),
+                sibling(AUDIT_FILE_SUFFIX),
+                audit_key,
+                storage.clone(),
+            ),
             sessions_file: StateFile::new(
                 sibling(SESSIONS_FILE_SUFFIX),
                 store::SESSIONS,
@@ -1502,10 +1920,20 @@ impl DeviceStore {
         policy: DevicePolicy,
         storage: Arc<Storage>,
     ) -> std::io::Result<Self> {
+        Self::open_limited(path, policy, storage, AuditLimits::default())
+    }
+
+    fn open_limited(
+        path: PathBuf,
+        policy: DevicePolicy,
+        storage: Arc<Storage>,
+        limits: AuditLimits,
+    ) -> std::io::Result<Self> {
         // Also covers the audit log's temps (`.<name>.audit.jsonl.*.tmp`).
         remove_stale_temps(&path)?;
-        let stored = match std::fs::read(&path) {
-            Ok(raw) => serde_json::from_slice::<StoredState>(&raw)
+        let stored = match std::fs::File::open(&path) {
+            // Streamed: an earlier relay's file also holds the audit logs.
+            Ok(file) => serde_json::from_reader::<_, StoredState>(std::io::BufReader::new(file))
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoredState::default(),
             Err(e) => return Err(e),
@@ -1514,7 +1942,7 @@ impl DeviceStore {
             grace_started_at,
             mut devices,
             requests,
-            audit: mut legacy_audit,
+            audit: LegacyAudit(legacy_audit),
         } = stored;
         // A device enrolled as an iPhone, iPad or Android before phones were a
         // class has no mark: it is a phone all the same. Marked here, and
@@ -1535,36 +1963,66 @@ impl DeviceStore {
         let fresh = state.grace_started_at == 0;
         let audit_key = load_or_create_audit_key(&path)?;
         let audit_path = AuditLog::path_for(&path);
-        let moved = !legacy_audit.is_empty();
-        let audit = if moved {
+        let moved = legacy_audit.is_some();
+        let (audit, rewrite) = if let Some(mut audit) = legacy_audit {
             // S9 landed after accounts already had audit history: migrate a
             // pre-chain log (see `migrate_legacy_audit`) instead of failing
             // to deserialize it and refusing to start.
-            migrate_legacy_audit(&mut legacy_audit, &audit_key);
+            migrate_legacy_audit(&mut audit.logs, &audit_key);
+            audit.recount();
+            audit.limits = limits;
+            if audit.entries > limits.entries || audit.bytes > limits.bytes {
+                audit.evict();
+            }
             // The devices file is the source until it is rewritten below
             // without the log, so a crash in between repeats this move
-            // rather than losing or doubling entries.
-            let mut audit = AuditLog {
-                path: Some(audit_path),
-                ..AuditLog::in_memory()
-            };
-            for (account, entries) in legacy_audit {
-                for entry in entries {
-                    audit.insert(account.clone(), entry);
-                }
-            }
-            audit.compact()?;
-            audit
+            // rather than losing or doubling entries. It replaces the audit
+            // log file, unless that one is too large to be a repeat's.
+            journal::set_aside_oversized(&audit_path, limits.segment)?;
+            audit.path = Some(audit_path);
+            (audit, true)
         } else {
-            AuditLog::load(audit_path)?
+            let (audit, loaded) = AuditLog::load(audit_path, limits)?;
+            (audit, loaded.rewrite)
         };
         let sessions = SessionLog::load(
             PathBuf::from(format!("{}{SESSIONS_FILE_SUFFIX}", path.display())),
-            &PathBuf::from(format!("{}{LEGACY_SESSIONS_FILE_SUFFIX}", path.display())),
+            PathBuf::from(format!("{}{LEGACY_SESSIONS_FILE_SUFFIX}", path.display())),
             now_secs(),
+            SESSIONS_READ_BYTES,
         )?;
         let mut store = Self::with_state(Some(path), policy, state, audit_key, audit, storage);
-        *store.sessions.get_mut().expect("sessions") = (sessions.1, sessions.0);
+        *store.sessions.get_mut().expect("sessions") = (sessions.live, sessions.log);
+        // At start, before anything is served. A volume too full for these
+        // two does not stop the relay: the failure is reported, memory has
+        // the content, and the next change writes the file again.
+        if rewrite {
+            let written = {
+                let mut audit = store.audit.lock().expect("audit");
+                store.audit_file.replace(audit.snapshot())
+            };
+            if let Err(e) = written.wait_blocking() {
+                if moved {
+                    // The devices file still has the only copy.
+                    return Err(e.into());
+                }
+                tracing::warn!(error = %e, "audit log not rewritten at start");
+            }
+        }
+        if sessions.rewrite {
+            let written = {
+                let mut guard = store.sessions.lock().expect("sessions");
+                let (live, log) = &mut *guard;
+                store.sessions_file.replace(log.snapshot(live))
+            };
+            match (written.wait_blocking(), sessions.legacy) {
+                (Ok(()), Some(legacy)) => std::fs::remove_file(legacy)?,
+                (Ok(()), None) => {}
+                (Err(e), _) => {
+                    tracing::warn!(error = %e, "device session journal not rewritten at start");
+                }
+            }
+        }
         if fresh || moved || backfilled {
             let written = {
                 let mut state = store.state.lock().expect("devices");
@@ -1650,6 +2108,7 @@ impl DeviceStore {
         for f in [&self.file, &self.audit_file, &self.sessions_file] {
             assert!(f.flush_blocking(std::time::Duration::from_secs(10)));
         }
+        self.archives.flush();
     }
 
     /// Holds the devices file's writer as a hung disk would (tests).
@@ -1734,8 +2193,8 @@ impl DeviceStore {
     /// Records `event` in `account`'s audit log and queues its line for
     /// the writer thread (never waits for the disk). A failed write is
     /// logged as `state persist failed`, store `audit`; the event stays in
-    /// memory and the next event rewrites the whole log, so the chain on
-    /// disk never has a gap.
+    /// memory and the next event replaces the files with what memory keeps
+    /// (bounded), so the chain on disk never has a gap.
     pub fn audit(&self, account: &str, event: AuditEvent) {
         let mut audit = self.audit.lock().expect("audit");
         let line = match audit.append(account, event, &self.audit_key) {
@@ -1749,7 +2208,7 @@ impl DeviceStore {
         };
         // Queued under the audit lock, so the file follows the chain's
         // order; written by the writer thread.
-        if audit.needs_compaction() || self.audit_file.append(&line).is_err() {
+        if self.audit_file.append(&line).is_err() {
             self.audit_file.replace(audit.snapshot()).detach();
         }
     }
@@ -1770,13 +2229,19 @@ impl DeviceStore {
     /// many were dropped. Pairing requests that ran out go too. Called at start and then hourly.
     pub fn trim_audit(&self, days: u64) -> usize {
         self.expire_requests();
+        self.archives.inner.resume();
         if days == 0 {
             return 0;
         }
         let cutoff = self.now().saturating_sub(days.saturating_mul(86_400));
         let mut audit = self.audit.lock().expect("audit");
         let dropped = audit.trim_before(cutoff);
-        if dropped > 0 && audit.path.is_some() {
+        // The files may hold expired lines memory trimmed long ago.
+        let expired_on_disk = audit.oldest_on_disk.is_some_and(|ts| ts < cutoff);
+        // An earlier sweep's write may have failed, and with it the removal
+        // of lines neither memory nor `oldest_on_disk` knows of any more.
+        let rewrite = dropped > 0 || expired_on_disk || !self.audit_file.last_ok();
+        if rewrite && audit.path.is_some() {
             self.audit_file.replace(audit.snapshot()).detach();
         }
         dropped
@@ -1787,17 +2252,16 @@ impl DeviceStore {
     pub fn audit_throttled(&self, key: &str, account: &str, event: AuditEvent) {
         let now = self.now();
         {
-            let mut throttle = self.throttle.lock().expect("throttle");
-            if throttle
-                .get(key)
-                .is_some_and(|last| now.saturating_sub(*last) < ACCESS_AUDIT_INTERVAL_SECS)
-            {
+            let mut seen = self.throttle.lock().expect("throttle");
+            if !journal::throttle(
+                &mut seen,
+                key,
+                now,
+                ACCESS_AUDIT_INTERVAL_SECS,
+                MAX_THROTTLED,
+            ) {
                 return;
             }
-            if throttle.len() > 10_000 {
-                throttle.retain(|_, last| now.saturating_sub(*last) < ACCESS_AUDIT_INTERVAL_SECS);
-            }
-            throttle.insert(key.to_owned(), now);
         }
         self.audit(account, event);
     }
@@ -1844,13 +2308,16 @@ impl DeviceStore {
         })
     }
 
+    /// Checks a proof's time and signature. It counts as used only once
+    /// [`Self::use_proof`] records it, after every other check of the
+    /// request.
     fn check_proof(
         &self,
         key: &[u8],
         message: &str,
         ts: u64,
         sig: &str,
-    ) -> Result<(), DeviceError> {
+    ) -> Result<Proof, DeviceError> {
         let now = self.now();
         if ts.abs_diff(now) > PROOF_SKEW_SECS {
             return Err(DeviceError::Proof(PROOF_STALE.into()));
@@ -1863,14 +2330,19 @@ impl DeviceStore {
         // would not catch a replay of that form.
         let raw = b64().decode(sig.trim()).unwrap_or_default();
         let r = &raw[..raw.len().min(32)];
-        let mut proofs = self.proofs.lock().expect("proofs");
-        proofs.retain(|_, exp| *exp > now);
-        let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, r).as_ref());
-        if proofs.contains_key(&fingerprint) {
-            return Err(DeviceError::Proof(PROOF_REPLAYED.into()));
-        }
-        proofs.insert(fingerprint, now + 2 * PROOF_SKEW_SECS + 1);
-        Ok(())
+        Ok(Proof(sha256(r)))
+    }
+
+    /// Records `proof` as used by `account`, or refuses it when it was.
+    fn use_proof(&self, account: &str, proof: Proof) -> Result<(), DeviceError> {
+        let now = self.now();
+        self.proofs.lock().expect("proofs").record(
+            account,
+            proof,
+            now,
+            MAX_PROOFS_PER_ACCOUNT,
+            MAX_PROOFS,
+        )
     }
 
     /// Revokes `account`'s other live devices on `machine` as superseded by
@@ -1974,7 +2446,7 @@ impl DeviceStore {
         let account = r.account;
         let raw = decode_public_key(r.public_key).map_err(DeviceError::Invalid)?;
         let id = device_id(&raw);
-        self.check_proof(&raw, &register_message(&id, r.ts), r.ts, r.sig)?;
+        let proof = self.check_proof(&raw, &register_message(&id, r.ts), r.ts, r.sig)?;
         let now = self.now();
         let name = clean_name(r.name);
         let grace = self.in_grace(now);
@@ -2013,6 +2485,8 @@ impl DeviceStore {
                     )));
                 }
             }
+            // The device may register for this account: now the proof counts.
+            self.use_proof(account, proof)?;
             // Registering again asks anew: an earlier denial is over.
             state.requests.remove(&id);
             let fresh = !state.devices.contains_key(&id);
@@ -2468,7 +2942,7 @@ impl DeviceStore {
             .filter(|d| d.account == account)
             .ok_or(DeviceError::NotFound)?;
         let raw = decode_public_key(&record.public_key).map_err(DeviceError::Invalid)?;
-        self.check_proof(&raw, &session_message(device, ts), ts, sig)?;
+        let proof = self.check_proof(&raw, &session_message(device, ts), ts, sig)?;
         let until = match record.state(now) {
             DeviceState::Pending | DeviceState::Expired if self.is_denied(device) => {
                 return Err(DeviceError::Denied)
@@ -2501,6 +2975,7 @@ impl DeviceStore {
                 return Err(DeviceError::Revoked("this device was revoked".into()))
             }
         };
+        self.use_proof(account, proof)?;
         let ttl = self.policy.ttl_secs;
         let step = RENEW_STEP_SECS.min(ttl / 2);
         // The common case moves nothing that must survive a restart: the
@@ -2570,14 +3045,16 @@ impl DeviceStore {
         };
         let hash = sha256_hex(&token);
         sessions.insert(hash.clone(), session.clone());
-        self.journal_sessions(
-            sessions,
-            log,
-            &[SessionLine::Open {
-                open: hash,
-                session,
-            }],
+        let mut lines = vec![SessionLine::Open {
+            open: hash,
+            session,
+        }];
+        lines.extend(
+            bound_sessions(sessions, Some(account), MAX_SESSIONS, MAX_SESSION_BYTES)
+                .into_iter()
+                .map(|end| SessionLine::End { end }),
         );
+        self.journal_sessions(sessions, log, &lines);
         Ok((token, expires))
     }
 
@@ -2650,8 +3127,10 @@ impl DeviceStore {
     /// its device records are deleted (not revoked), its sessions ended and
     /// the session journal rewritten without them, its whole audit chain
     /// dropped (other accounts' chains are separate and still verify) and
-    /// its access-throttle entries forgotten. Idempotent; every file is
-    /// rewritten each call so a retry after a failed write finishes the job.
+    /// its access-throttle entries forgotten. Oversized audit files that were
+    /// set aside are only queued to be searched: ask
+    /// [`Self::archives_erased`] for the outcome. Idempotent; every file is rewritten each call so a retry
+    /// after a failed write finishes the job.
     pub async fn erase_account(
         &self,
         account: &str,
@@ -2695,8 +3174,8 @@ impl DeviceStore {
         sessions_written
             .await
             .map_err(|e| DeviceError::Storage(e.to_string()))?;
-        // Proof fingerprints are hashes of signatures, not tied to an
-        // account, and expire in minutes; the access throttle keys are.
+        // Used proofs are kept by hashes only and expire in minutes; the
+        // access throttle's keys name the account.
         self.throttle
             .lock()
             .expect("throttle")
@@ -2705,7 +3184,6 @@ impl DeviceStore {
         let audit_written = {
             let mut audit = self.audit.lock().expect("audit");
             if let Some(log) = audit.logs.remove(account) {
-                audit.retained -= log.len();
                 out.audit_entries = log.len();
             }
             // Other accounts' entries that name this one are rewritten and
@@ -2714,6 +3192,7 @@ impl DeviceStore {
             for log in audit.logs.values_mut() {
                 out.audit_rewritten += rewrite_audit(log, account, emails, &key);
             }
+            audit.recount();
             if audit.path.is_some() {
                 self.audit_file.replace(audit.snapshot())
             } else {
@@ -2723,7 +3202,27 @@ impl DeviceStore {
         audit_written
             .await
             .map_err(|e| DeviceError::Storage(e.to_string()))?;
+        // Only queued: the files can be huge, and what follows this (grants,
+        // pairing codes, the pool) must not wait for them.
+        let inner = self.archives.inner.clone();
+        let (account, emails) = (account.to_owned(), emails.to_vec());
+        tokio::task::spawn_blocking(move || inner.request(&account, &emails))
+            .await
+            .map_err(|e| DeviceError::Storage(e.to_string()))?;
         Ok(out)
+    }
+
+    /// Whether the audit files set aside as oversized no longer name
+    /// `account` or `emails` (true when there are none). An
+    /// [`Self::erase_account`] starts that and does not wait for it: until
+    /// this is true the account is not erased completely. It goes on over
+    /// restarts.
+    pub async fn archives_erased(&self, account: &str, emails: &[String]) -> std::io::Result<bool> {
+        let inner = self.archives.inner.clone();
+        let (account, emails) = (account.to_owned(), emails.to_vec());
+        tokio::task::spawn_blocking(move || inner.is_erased(&account, &emails))
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     /// Revokes `id` and ends its sessions.
@@ -3563,21 +4062,179 @@ pub(crate) mod tests {
         assert!(reopened.verify_audit_chain("acct").is_ok());
     }
 
+    /// Small limits, so a test reaches them: memory keeps 100 entries or
+    /// 40 kB, each of the two files 64 kB.
+    fn small() -> AuditLimits {
+        AuditLimits {
+            entries: 100,
+            bytes: 40_000,
+            segment: 64_000,
+        }
+    }
+
+    fn open_small(path: &Path) -> DeviceStore {
+        DeviceStore::open_limited(path.to_owned(), enforcing(), Arc::default(), small()).unwrap()
+    }
+
+    /// Bytes of every audit file next to `path`, those set aside left out.
+    fn audit_disk(path: &Path) -> u64 {
+        let active = AuditLog::path_for(path);
+        [journal::rotated_path(&active), active]
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    fn assert_within(store: &DeviceStore, limits: AuditLimits) {
+        let audit = store.audit.lock().unwrap();
+        assert!(audit.entries <= limits.entries, "{} entries", audit.entries);
+        assert!(audit.bytes <= limits.bytes, "{} bytes", audit.bytes);
+        let (entries, bytes) = (audit.entries, audit.bytes);
+        drop(audit);
+        let mut audit = store.audit.lock().unwrap();
+        audit.recount();
+        assert_eq!((audit.entries, audit.bytes), (entries, bytes), "counted");
+    }
+
     #[test]
-    fn trimmed_entries_are_compacted_out_of_the_file() {
+    fn the_defaults_bound_disk_to_tens_of_megabytes() {
+        let limits = AuditLimits::default();
+        assert!(2 * limits.segment <= 64 << 20);
+        // One full file holds what memory keeps, and one queued batch fits.
+        assert!(limits.bytes < limits.segment);
+        assert!(crate::persist::MAX_QUEUED_APPEND_BYTES as u64 <= limits.segment);
+    }
+
+    #[test]
+    fn a_size_is_never_less_than_the_line_it_stands_for() {
+        let key = [1u8; 32];
+        let full = AuditEvent::at("machine_\"access\"", u64::MAX)
+            .device(Some("dev\\1"))
+            .machine("m\n\u{1}")
+            .subject("é@example.test")
+            .detail("x".repeat(3000))
+            .clipped();
+        assert_eq!(full.detail.as_ref().unwrap().len(), AUDIT_FIELD_BYTES);
+        for event in [AuditEvent::new("k"), full] {
+            let mut entry = chain_next(&[], event, &key);
+            entry.at_us = u64::MAX;
+            let line = serde_json::to_vec(&AuditLineOut {
+                account: "a\"b",
+                entry: &entry,
+            })
+            .unwrap();
+            assert!((line.len() as u64) < AuditLog::size("a\"b", &entry));
+        }
+    }
+
+    #[test]
+    fn many_accounts_stay_within_the_global_limits_on_disk_and_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let store = open_small(&path);
+        store.audit("quiet", AuditEvent::new("device_registered"));
+        for n in 0..1_500 {
+            store.audit(
+                &format!("acct-{}", n % 70),
+                AuditEvent::new("machine_access").detail(format!("n{n}")),
+            );
+            if n % 100 == 0 {
+                store.flush();
+                assert!(audit_disk(&path) <= 2 * small().segment);
+                assert_within(&store, small());
+            }
+        }
+        store.flush();
+        assert!(journal::rotated_path(&AuditLog::path_for(&path)).exists());
+        assert!(audit_disk(&path) <= 2 * small().segment);
+        // The oldest went first, whosever it was.
+        assert!(store.audit_log("quiet", 10).is_empty());
+        let newest = store.audit_log(&format!("acct-{}", 1_499 % 70), 10);
+        assert_eq!(newest.last().unwrap().detail.as_deref(), Some("n1499"));
+        // An account whose entries all left starts a new chain.
+        store.audit("quiet", AuditEvent::new("machine_access"));
+        drop(store);
+
+        let reopened = open_small(&path);
+        assert_within(&reopened, small());
+        for n in 0..70 {
+            assert!(reopened.verify_audit_chain(&format!("acct-{n}")).is_ok());
+        }
+        let log = reopened.audit_log(&format!("acct-{}", 1_499 % 70), 10);
+        assert_eq!(log.last(), newest.last());
+        assert_eq!(reopened.audit_log("quiet", 10).len(), 1);
+    }
+
+    /// Entries of one second go in the order they were recorded, whatever the
+    /// accounts are called, also after a restart.
+    #[test]
+    fn the_newest_entries_stay_when_all_share_a_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let store = open_small(&path);
+        let at = now_secs();
+        // The account whose name sorts first records last.
+        for account in ["zed", "mid", "abe"] {
+            for n in 0..45 {
+                let mut event = AuditEvent::new("machine_access").detail(format!("n{n}"));
+                event.ts = at;
+                store.audit(account, event);
+            }
+        }
+        let kept = |store: &DeviceStore| {
+            ["abe", "mid", "zed"].map(|a| store.audit_log(a, usize::MAX).len())
+        };
+        let before = kept(&store);
+        assert_eq!(before[0], 45, "the newest: {before:?}");
+        assert!(before[1] > before[2], "{before:?}");
+        // A snapshot groups the file by account; the order survives it.
+        {
+            let mut audit = store.audit.lock().unwrap();
+            store.audit_file.replace(audit.snapshot()).detach();
+        }
+        store.flush();
+        drop(store);
+        let reopened = open_small(&path);
+        assert_eq!(kept(&reopened), before);
+        for n in 0..50 {
+            let mut event = AuditEvent::new("machine_access").detail(format!("n{n}"));
+            event.ts = at;
+            reopened.audit("abc", event);
+        }
+        let after = ["abc", "abe", "zed"].map(|a| reopened.audit_log(a, usize::MAX).len());
+        assert_eq!((after[0], after[2]), (50, 0), "{after:?}");
+        assert!(after[1] > 0);
+    }
+
+    #[test]
+    fn a_chain_that_began_anew_replaces_its_earlier_part_still_on_disk() {
+        let key = [1u8; 32];
+        let mut old = Vec::new();
+        for _ in 0..3 {
+            chain_append(&mut old, AuditEvent::new("machine_access"), &key);
+        }
+        let mut audit = AuditLog::in_memory();
+        for e in old {
+            audit.insert("acct", e);
+        }
+        let new = chain_next(&[], AuditEvent::new("device_session"), &key);
+        audit.insert("acct", new.clone());
+        assert_eq!(audit.logs["acct"], [new]);
+        assert_eq!(audit.entries, 1);
+    }
+
+    #[test]
+    fn an_account_past_its_limit_is_trimmed_without_a_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("devices.json");
         let store = DeviceStore::open(path.clone(), enforcing()).unwrap();
-        store.audit.lock().unwrap().compact_slack = 100;
         for _ in 0..(AUDIT_LIMIT + 150) {
             store.audit("acct", AuditEvent::new("machine_access"));
         }
         store.audit("other", AuditEvent::new("machine_access"));
-        let lines = std::fs::read_to_string(AuditLog::path_for(&path))
-            .unwrap()
-            .lines()
-            .count();
-        assert!(lines <= AUDIT_LIMIT + 1 + 100, "{lines} lines");
+        store.flush();
+        assert_eq!(store.audit_log("acct", usize::MAX).len(), AUDIT_LIMIT);
         drop(store);
         let reopened = DeviceStore::open(path, enforcing()).unwrap();
         let log = reopened.audit_log("acct", usize::MAX);
@@ -3585,6 +4242,470 @@ pub(crate) mod tests {
         assert_eq!(log.last().unwrap().seq, (AUDIT_LIMIT + 150) as u64);
         assert!(reopened.verify_audit_chain("acct").is_ok());
         assert_eq!(reopened.audit_log("other", 10).len(), 1);
+    }
+
+    /// `n` chained lines of `account`, as earlier relays wrote them.
+    fn old_lines(account: &str, n: usize, key: &[u8; 32]) -> Vec<u8> {
+        let mut log = Vec::new();
+        let mut out = Vec::new();
+        for i in 0..n {
+            chain_append(
+                &mut log,
+                AuditEvent::new("machine_access").detail(format!("n{i}")),
+                key,
+            );
+            let entry = log.last().unwrap();
+            serde_json::to_writer(&mut out, &AuditLineOut { account, entry }).unwrap();
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// A multi-GiB file from an earlier relay (a hole, then real lines at
+    /// its end), under the real limits.
+    #[cfg(unix)]
+    #[test]
+    fn a_huge_old_file_is_moved_aside_unread_and_its_end_stays_in_use() {
+        use std::io::{Read as _, Seek as _, Write as _};
+        const HUGE: u64 = 3 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let active = AuditLog::path_for(&path);
+        let key = load_or_create_audit_key(&path).unwrap();
+        let lines = old_lines("acct", 300, &key);
+        let mut f = std::fs::File::create(&active).unwrap();
+        f.write_all(b"first").unwrap();
+        f.seek(std::io::SeekFrom::Start(HUGE)).unwrap();
+        f.write_all(b"\n").unwrap();
+        f.write_all(&lines).unwrap();
+        drop(f);
+        let len = std::fs::metadata(&active).unwrap().len();
+
+        // What a load reads is bounded, on a link so the store sees its own.
+        let probe = dir.path().join("probe.jsonl");
+        std::fs::hard_link(&active, &probe).unwrap();
+        let (log, loaded) = AuditLog::load(probe, AuditLimits::default()).unwrap();
+        assert!(loaded.bytes <= AUDIT_TOTAL_BYTES + 1, "{loaded:?}");
+        assert_eq!(log.entries, 300);
+
+        let store = DeviceStore::open(path.clone(), enforcing()).unwrap();
+        assert_within(&store, AuditLimits::default());
+        let log = store.audit_log("acct", usize::MAX);
+        assert_eq!(log.len(), 300);
+        assert!(store.verify_audit_chain("acct").is_ok());
+        // The journal is small again; the old file is whole, under its new
+        // name, and was not copied.
+        assert!(audit_disk(&path) < 1 << 20);
+        let aside = journal::set_aside_files(&active).unwrap();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::metadata(&aside[0]).unwrap().len(), len);
+        let mut head = [0u8; 5];
+        let mut f = std::fs::File::open(&aside[0]).unwrap();
+        f.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"first");
+
+        // The chain goes on, and a restart reads only the new files.
+        store.audit("acct", AuditEvent::new("machine_access"));
+        drop(store);
+        let reopened = DeviceStore::open(path, enforcing()).unwrap();
+        assert_eq!(reopened.audit_log("acct", usize::MAX).len(), 301);
+        assert!(reopened.verify_audit_chain("acct").is_ok());
+        assert_eq!(journal::set_aside_files(&active).unwrap(), aside);
+    }
+
+    #[test]
+    fn a_stop_after_moving_the_old_file_aside_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let active = AuditLog::path_for(&path);
+        let key = load_or_create_audit_key(&path).unwrap();
+        std::fs::write(&active, old_lines("acct", 400, &key)).unwrap();
+        // The process dies right after the rename.
+        let aside = journal::set_aside_oversized(&active, small().segment)
+            .unwrap()
+            .expect("moved");
+        assert!(!active.exists());
+
+        let store = open_small(&path);
+        assert_within(&store, small());
+        let log = store.audit_log("acct", usize::MAX);
+        assert!(log.len() > 50, "{}", log.len());
+        assert_eq!(log.last().unwrap().seq, 400);
+        assert!(store.verify_audit_chain("acct").is_ok());
+        assert_eq!(journal::set_aside_files(&active).unwrap(), [aside]);
+        assert!(active.exists(), "its window is the new journal");
+    }
+
+    #[tokio::test]
+    async fn an_erasure_reaches_the_rotated_file_and_the_one_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let active = AuditLog::path_for(&path);
+        let key = load_or_create_audit_key(&path).unwrap();
+        let mut old = old_lines("ada-sub", 200, &key);
+        let bob = old_lines("bob-sub", 200, &key);
+        old.extend(&bob);
+        let named = chain_next(
+            &[],
+            AuditEvent::new("shared_access")
+                .subject("Ada@Example.test")
+                .detail("by ada-sub"),
+            &key,
+        );
+        serde_json::to_writer(
+            &mut old,
+            &AuditLineOut {
+                account: "cy-sub",
+                entry: &named,
+            },
+        )
+        .unwrap();
+        old.push(b'\n');
+        std::fs::write(&active, &old).unwrap();
+
+        let store = open_small(&path);
+        for _ in 0..200 {
+            store.audit("ada-sub", AuditEvent::new("machine_access"));
+        }
+        store.flush();
+        assert!(journal::rotated_path(&active).exists());
+        let emails = vec!["ada@example.test".to_owned()];
+        let erased = store.erase_account("ada-sub", &emails).await.unwrap();
+        assert!(erased.audit_entries > 0);
+        archives_done(&store, "ada-sub", &emails);
+        for e in std::fs::read_dir(dir.path()).unwrap() {
+            let raw = std::fs::read(e.unwrap().path()).unwrap();
+            let raw = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            assert!(!raw.contains("ada-sub") && !raw.contains("ada@example"));
+        }
+        // The file set aside keeps its size and everyone else's lines.
+        let aside = journal::set_aside_files(&active).unwrap();
+        let kept = std::fs::read(&aside[0]).unwrap();
+        assert_eq!(kept.len(), old.len());
+        assert!(kept.windows(bob.len()).any(|w| w == bob));
+        let blank = |l: &&[u8]| !l.is_empty() && l.iter().all(|b| *b == b' ');
+        let blanked = kept.split(|b| *b == b'\n').filter(blank).count();
+        assert_eq!(blanked, 200, "every line of the account");
+        let last = kept.split(|b| *b == b'\n').rev().nth(1).unwrap();
+        let last: AuditLineIn = serde_json::from_slice(last).unwrap();
+        assert_eq!(last.account, "cy-sub");
+        assert!(last.entry.event.subject.is_some());
+        // Again: nothing left to do, and nothing comes back.
+        let again = store.erase_account("ada-sub", &emails).await.unwrap();
+        assert_eq!(again, DeviceErase::default());
+        drop(store);
+        let reopened = open_small(&path);
+        assert!(reopened.audit_log("ada-sub", 10).is_empty());
+    }
+
+    /// Waits until `account` is out of the audit files set aside.
+    fn archives_done(store: &DeviceStore, account: &str, emails: &[String]) {
+        let start = std::time::Instant::now();
+        while !store.archives.inner.is_erased(account, emails).unwrap() {
+            assert!(start.elapsed().as_secs() < 30, "still not erased");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        store.flush();
+    }
+
+    /// A devices file with an oversized audit log of two accounts next to it.
+    fn with_old_log(dir: &Path) -> (PathBuf, PathBuf) {
+        let path = dir.join("devices.json");
+        let active = AuditLog::path_for(&path);
+        let key = load_or_create_audit_key(&path).unwrap();
+        let mut old = old_lines("ada-sub", 200, &key);
+        old.extend(old_lines("bob-sub", 200, &key));
+        std::fs::write(&active, old).unwrap();
+        (path, active)
+    }
+
+    #[tokio::test]
+    async fn an_erasure_does_not_wait_for_the_file_set_aside_or_call_it_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, active) = with_old_log(dir.path());
+        let store = open_small(&path);
+        let aside = journal::set_aside_files(&active).unwrap();
+        let read = || String::from_utf8(std::fs::read(&aside[0]).unwrap()).unwrap();
+        let paused = &store.archives.inner.paused;
+        paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Both return while the file is not even opened, and neither is
+        // said to be done.
+        for account in ["ada-sub", "bob-sub"] {
+            store.erase_account(account, &[]).await.unwrap();
+            assert!(store.audit_log(account, 10).is_empty());
+        }
+        for account in ["ada-sub", "bob-sub"] {
+            assert!(!store.archives_erased(account, &[]).await.unwrap());
+            assert!(read().contains(account));
+        }
+        paused.store(false, std::sync::atomic::Ordering::Relaxed);
+        archives_done(&store, "ada-sub", &[]);
+        archives_done(&store, "bob-sub", &[]);
+        assert!(!read().contains("ada-sub") && !read().contains("bob-sub"));
+        // Asked again, it is known; with another address, it is not.
+        store.erase_account("ada-sub", &[]).await.unwrap();
+        assert!(store.archives_erased("ada-sub", &[]).await.unwrap());
+        let email = ["ada@example.test".to_owned()];
+        assert!(!store.archives_erased("ada-sub", &email).await.unwrap());
+        store.erase_account("ada-sub", &email).await.unwrap();
+        archives_done(&store, "ada-sub", &email);
+        // A later one with another address again forgets neither.
+        let other = ["ada@other.test".to_owned()];
+        store.erase_account("ada-sub", &other).await.unwrap();
+        archives_done(&store, "ada-sub", &other);
+        assert!(store.archives_erased("ada-sub", &email).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_cannot_be_saved_as_done_is_not_called_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = with_old_log(dir.path());
+        let store = open_small(&path);
+        // A directory in the file's place: nothing can be saved there.
+        let saved = dir.path().join("devices.json.audit-erasures.json");
+        std::fs::create_dir(&saved).unwrap();
+        store.erase_account("ada-sub", &[]).await.unwrap();
+        let start = std::time::Instant::now();
+        while store.archives.inner.is_running() {
+            assert!(start.elapsed().as_secs() < 30, "still running");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!store.archives_erased("ada-sub", &[]).await.unwrap());
+        // Still queued: the hourly sweep goes on with it.
+        std::fs::remove_dir(&saved).unwrap();
+        store.trim_audit(0);
+        archives_done(&store, "ada-sub", &[]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_goes_on_with_a_queued_erasure_of_the_file_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, active) = with_old_log(dir.path());
+        let store = open_small(&path);
+        let paused = &store.archives.inner.paused;
+        paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        store.erase_account("ada-sub", &[]).await.unwrap();
+        store.flush();
+        drop(store);
+        let aside = journal::set_aside_files(&active).unwrap();
+        let raw = std::fs::read(&aside[0]).unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("ada-sub"));
+
+        // Nobody asks again: opening is enough.
+        let reopened = open_small(&path);
+        archives_done(&reopened, "ada-sub", &[]);
+        for e in std::fs::read_dir(dir.path()).unwrap() {
+            let raw = std::fs::read(e.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&raw).contains("ada-sub"));
+        }
+        // Once the operator removed the file nothing is remembered.
+        std::fs::remove_file(&aside[0]).unwrap();
+        reopened.trim_audit(0);
+        assert!(reopened.archives_erased("anyone", &[]).await.unwrap());
+    }
+
+    #[test]
+    fn a_trim_whose_write_failed_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let active = AuditLog::path_for(&path);
+        let store = open_small(&path);
+        let mut old = AuditEvent::new("machine_access");
+        old.ts = now_secs() - 500 * 86_400;
+        store.audit("expired-sub", old);
+        store.audit("acct", AuditEvent::new("machine_access"));
+        store.flush();
+        // A directory in the file's place: the snapshot cannot replace it.
+        let saved = dir.path().join("saved");
+        std::fs::rename(&active, &saved).unwrap();
+        std::fs::create_dir(&active).unwrap();
+        assert_eq!(store.trim_audit(400), 1);
+        store.flush();
+        assert!(!store.audit_file.last_ok());
+        std::fs::remove_dir(&active).unwrap();
+        std::fs::rename(&saved, &active).unwrap();
+        // Nothing new expired, and still the next sweep finishes the job.
+        assert_eq!(store.trim_audit(400), 0);
+        store.flush();
+        let raw = std::fs::read_to_string(&active).unwrap();
+        assert!(
+            !raw.contains("expired-sub") && raw.contains("acct"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn one_account_cannot_use_up_the_proofs_of_the_others() {
+        let proof = |n: u64| Proof(sha256(&n.to_be_bytes()));
+        let refused = |r: Result<(), DeviceError>| matches!(r, Err(DeviceError::TooManyProofs));
+        let mut proofs = Proofs::default();
+        // Alone, an account stops at its own limit.
+        for n in 0..5 {
+            proofs.record("busy", proof(n), 100, 5, 8).unwrap();
+        }
+        assert!(refused(proofs.record("busy", proof(5), 100, 5, 8)));
+        // With the total reached, one over its share is refused, and an
+        // account that used few is not.
+        for n in 10..13 {
+            proofs.record("other", proof(n), 101, 5, 8).unwrap();
+        }
+        assert_eq!(proofs.used.len(), 8);
+        assert!(refused(proofs.record("busy", proof(6), 101, 9, 8)));
+        proofs.record("quiet", proof(20), 101, 5, 8).unwrap();
+        // No proof is forgotten for it.
+        assert!(matches!(
+            proofs.record("busy", proof(0), 101, 5, 8),
+            Err(DeviceError::Proof(_))
+        ));
+        // They leave in the order they came, with the accounts' counts.
+        let later = 100 + 2 * PROOF_SKEW_SECS + 1;
+        proofs.record("busy", proof(30), later, 5, 8).unwrap();
+        assert_eq!(proofs.used.len(), 5, "three of other, quiet's, the new one");
+        assert_eq!(proofs.expiry.len(), 5);
+        proofs.record("busy", proof(31), later * 2, 5, 8).unwrap();
+        assert_eq!((proofs.used.len(), proofs.by_account.len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_proof_counts_only_once_its_device_is_let_in() {
+        let store = DeviceStore::in_memory(enforcing());
+        let (first, waiting) = (TestKey::new(), TestKey::new());
+        register(&store, "acct", &first, true, Some(now_secs()))
+            .await
+            .unwrap();
+        register(&store, "acct", &waiting, false, None)
+            .await
+            .unwrap();
+        let before = store.proofs.lock().unwrap().used.len();
+        assert_eq!(before, 2);
+        // A device that waits for approval, and a key of another account.
+        assert!(session(&store, "acct", &waiting).await.is_err());
+        assert!(register(&store, "other", &first, true, Some(now_secs()))
+            .await
+            .is_err());
+        assert_eq!(store.proofs.lock().unwrap().used.len(), before);
+        session(&store, "acct", &first).await.unwrap();
+        assert_eq!(store.proofs.lock().unwrap().used.len(), before + 1);
+    }
+
+    #[test]
+    fn a_session_ended_before_the_journals_window_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let legacy = dir.path().join("s.json");
+        let map = json!({"ended": {"account": "acct", "device": "dev_a", "expires": 1_000}});
+        std::fs::write(&legacy, serde_json::to_vec(&map).unwrap()).unwrap();
+        let mut raw = b"{\"end\":\"ended\"}\n".to_vec();
+        for n in 0..100 {
+            raw.extend(format!("{{\"end\":\"h{n}\"}}\n").into_bytes());
+        }
+        std::fs::write(&path, &raw).unwrap();
+        for window in [500, 1 << 20] {
+            let loaded = SessionLog::load(path.clone(), legacy.clone(), 100, window).unwrap();
+            assert!(loaded.live.is_empty(), "window {window}");
+            assert!(loaded.rewrite && loaded.legacy.is_some());
+        }
+        // Without a journal the map is what there is.
+        std::fs::remove_file(&path).unwrap();
+        let loaded = SessionLog::load(path, legacy, 100, 500).unwrap();
+        assert!(loaded.live.contains_key("ended"));
+    }
+
+    #[test]
+    fn expired_lines_leave_the_files_even_when_memory_trimmed_them_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let store = open_small(&path);
+        let mut old = AuditEvent::new("machine_access");
+        old.ts = now_secs() - 500 * 86_400;
+        store.audit("expired-sub", old);
+        for _ in 0..120 {
+            store.audit("acct", AuditEvent::new("machine_access"));
+        }
+        store.flush();
+        let on_disk = || {
+            std::fs::read_to_string(AuditLog::path_for(&path))
+                .unwrap()
+                .contains("expired-sub")
+        };
+        assert!(store.audit_log("expired-sub", 1).is_empty());
+        assert!(on_disk());
+        store.trim_audit(400);
+        store.flush();
+        assert!(!on_disk());
+    }
+
+    #[test]
+    fn an_old_audit_log_inside_the_devices_file_is_read_within_the_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let events: Vec<_> = (0..300)
+            .map(|n| json!({"ts": 1_790_000_000u64 + n, "kind": "machine_access"}))
+            .collect();
+        let old = json!({
+            "grace_started_at": 1_790_000_000u64,
+            "devices": {},
+            "audit": { "a": events.clone(), "b": events },
+        });
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let store = open_small(&path);
+        assert_within(&store, small());
+        for account in ["a", "b"] {
+            let log = store.audit_log(account, usize::MAX);
+            assert!(log.len() > 20, "{account}: {}", log.len());
+            assert_eq!(log.last().unwrap().ts, 1_790_000_299);
+            assert!(store.verify_audit_chain(account).is_ok());
+        }
+    }
+
+    #[test]
+    fn live_sessions_are_bounded_per_account_and_overall() {
+        let session = |account: &str, expires| Session {
+            account: account.into(),
+            device: "dev_a".into(),
+            expires,
+        };
+        let mut live = HashMap::new();
+        for n in 0..(MAX_SESSIONS_PER_ACCOUNT as u64 + 2) {
+            live.insert(format!("h{n}"), session("busy", 1_000 + n));
+        }
+        live.insert("other".into(), session("quiet", 1));
+        let mut ended = bound_sessions(&mut live, Some("busy"), MAX_SESSIONS, MAX_SESSION_BYTES);
+        ended.sort();
+        assert_eq!(ended, ["h0", "h1"], "only the busy account's, oldest first");
+        assert!(live.contains_key("other"));
+        bound_sessions(&mut live, None, 100, MAX_SESSION_BYTES);
+        assert_eq!(live.len(), 90);
+        assert!(!live.contains_key("other"), "closest to its end");
+        bound_sessions(&mut live, None, 100, 2_000);
+        assert!(!live.is_empty() && live.len() < 25, "{}", live.len());
+    }
+
+    #[test]
+    fn a_huge_session_journal_is_read_from_its_end_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut raw = Vec::new();
+        for n in 0..1_000u64 {
+            let line = SessionLine::Open {
+                open: format!("h{n}"),
+                session: Session {
+                    account: "acct".into(),
+                    device: "dev_a".into(),
+                    expires: if n % 2 == 0 { 10 } else { 1_000 },
+                },
+            };
+            serde_json::to_writer(&mut raw, &line).unwrap();
+            raw.push(b'\n');
+        }
+        raw.extend(b"{\"end\":\"h999\"}\n");
+        std::fs::write(&path, raw).unwrap();
+        let loaded = SessionLog::load(path, dir.path().join("none"), 100, 4_000).unwrap();
+        assert!(loaded.rewrite, "the file shrinks to the live ones");
+        assert!(loaded.log.lines < 100, "{}", loaded.log.lines);
+        assert!(loaded.live.contains_key("h997"));
+        assert!(!loaded.live.contains_key("h999") && !loaded.live.contains_key("h998"));
+        assert!(!loaded.live.contains_key("h1"), "before the window");
     }
 
     #[test]

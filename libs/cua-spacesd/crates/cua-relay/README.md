@@ -216,7 +216,8 @@ without printing proxy credentials, relay URL queries or response bodies.
   default), devices signed in from before keep access, flagged and audited.
 - **Audit.** Every enrollment change, device session, machine access, share
   change, registration and sharing stop is recorded in the account's audit
-  log (`GET /v1/audit`, `cua devices audit`), bounded and persisted with the
+  log (`GET /v1/audit`, `cua devices audit`), bounded per account and for the
+  whole relay (see "State, backups and retention") and persisted with the
   devices.
 
 - **Pairing codes** ("add a machine" by link or QR). An enrolled device
@@ -298,8 +299,10 @@ spacesd credential (bearer, ticket or signed URL).
   Keyvault's own audit log is. `GET /v1/audit` (200 events by default, up to
   `AUDIT_LIMIT`) and `GET /v1/audit?format=jsonl` (the full retained chain,
   one entry per line, for export to a SIEM or backup) both carry the chain
-  fields. `AUDIT_LIMIT` (retention per account) is 5,000, up from an
-  earlier 500. `cua_relay::devices::verify_audit_chain` checks a chain (or
+  fields. An account keeps at most 5,000 events (`AUDIT_LIMIT`, up from an
+  earlier 500), and fewer when all accounts together reach the relay's limits
+  (50,000 events or 24 MiB): then the oldest go first, whosever they are, so
+  export what you must keep. `cua_relay::devices::verify_audit_chain` checks a chain (or
   a whole account's, `DeviceStore::verify_audit_chain`); a copy of the
   devices file alone (a backup, a disk snapshot) cannot be edited
   undetectably, since reproducing a valid `mac` needs the separate audit
@@ -570,7 +573,7 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_MONTHLY_CAP_BYTES` | `0` (unlimited) | Hard cap on the bytes this relay forwards per UTC calendar month, mesh packets and computer tunnels together. Per relay instance. See "Monthly traffic cap". |
 | `CUA_RELAY_EGRESS_FILE` | `<state>.egress.json` | Where this month's count is kept. A relay with a cap does not start without this or `CUA_RELAY_STATE_FILE`. |
 | `CUA_RELAY_ANALYTICS_KEY_FILE` | `<state file>.analytics-key`, else next to the devices or mesh file | 32-byte secret behind the PostHog distinct id, the short tags log lines carry for an account and the names of static tokens in the mesh registry (HMAC-SHA256; created 0600 on first use). Back it up with the state files; a new key only changes the ids, and forgets which static token an offline machine joined with. |
-| `CUA_RELAY_AUDIT_RETENTION_DAYS` | `400` | Days audit entries (devices and teams) are kept, on top of the per-account count limit. `0`: count limit only. Expired entries leave the file at start and hourly; the hash chain of what is left still verifies. |
+| `CUA_RELAY_AUDIT_RETENTION_DAYS` | `400` | Days audit entries (devices and teams) are kept, on top of the per-account and relay-wide size limits. `0`: size limits only. Expired entries leave the file at start and hourly; the hash chain of what is left still verifies. |
 | `CUA_RELAY_MESH_ENDPOINT_RETENTION_DAYS` | `7` | A mesh node offline longer than this loses its stored endpoints (its key registration stays). `0`: never. |
 | `CUA_RELAY_STATE_RESERVE_PERCENT` | `15` | Pool writes leave at least this share of the state volume free (device, session, directory and mesh writes may use it). |
 | `CUA_RELAY_STATE_RESERVE_MIB` | `256` | ... and at least this many MiB. |
@@ -667,8 +670,8 @@ Everything the relay keeps lives next to the state file, on one volume:
 |---|---|---|
 | Machine directory | `<state>` | Compact JSON, rewritten (streamed, temp file + rename) only when a record really changes. A failed write refuses the change (`500 storage`); memory keeps the old record. |
 | Devices | `<state>.devices.json` | Compact JSON, devices only, rewritten (streamed) per device change. A failed write refuses the change. |
-| Audit log | `<devices>.audit.jsonl` | One fsynced line per event; the last 5000 per account and nothing older than `CUA_RELAY_AUDIT_RETENTION_DAYS` in memory; rewritten when trimmed lines pass 50 000 and at once when entries expire by age. A failed write drops the event (counted). |
-| Device sessions | `<devices>.sessions.jsonl` | One fsynced line per session opened or ended; rewritten with the live ones when it holds 4096 lines more than twice their number. Best effort: a lost line only costs a client a new session (an ended device's sessions are refused regardless). |
+| Audit log | `<devices>.audit.jsonl`, `<devices>.audit.jsonl.1` | One fsynced line per event, appended. At 32 MiB the file is renamed to `.1`, replacing the one before, so the log never takes more than 64 MiB. Memory keeps the last 5000 per account, within 50 000 events and 24 MiB for all accounts. What memory keeps (at most 24 MiB) replaces both files when entries expire by age, an account is erased, a line is unreadable or a write failed. An event whose write fails stays in memory for that; only one that cannot be encoded is dropped (counted). See "An oversized audit log" below. |
+| Device sessions | `<devices>.sessions.jsonl` | One fsynced line per session opened or ended; rewritten with the live ones when it holds 4096 lines more than twice their number. At most 4096 live sessions per account and 100 000 (or 24 MiB) in all: past that the ones closest to their end are ended. At start at most the last 64 MiB are read. Best effort: a lost line only costs a client a new session (an ended device's sessions are refused regardless). |
 | Mesh registry | `<state>.mesh.json` | Compact JSON, one coalesced write per burst of changes (off the async workers), retried with backoff on failure. A new node waits for the write that covers it; a pairing is confirmed only once saved. Soft state: nodes register again on reconnect. Endpoint addresses nodes report are never written to it. |
 | Monthly traffic | `<state>.egress.json` | The month and the bytes forwarded in it. With a cap it is written ahead of use and names at least what was forwarded (see "Monthly traffic cap"); without one, at most once a minute. |
 | Pools | `<state>.pool/<account>/` | `log.jsonl` and `terminal.txt` appended (fsynced) per append; `lease.json`, `keys.json`, `snapshot.bin` replaced whole. A new snapshot is written as `snapshot-<seq>.bin` and becomes `snapshot.bin` once `lease.json` names its seq, so a stop in between leaves the old one or the new one, never a mix. A failed append is cut back (no torn line) and answered `500 storage`. |
@@ -676,6 +679,21 @@ Everything the relay keeps lives next to the state file, on one volume:
 | Space settings | `<state>.spaces.json` | Compact JSON of each account's default Space and fallback, rewritten (streamed) per change. A failed write refuses the change (`500`). |
 | Pending deletions | `<state>.pending-deletions.json` | Compact JSON of removed computers' Spaces still to delete on them, rewritten (streamed) per removal and ack; records older than 90 days are dropped. A failed write refuses the removal (`500`, nothing removed). |
 | Grants | `<state>.grants.json` | Compact JSON of who reached each machine and whose access was revoked, rewritten (streamed) on a change. A failed write is not rolled back (a revoke holds in memory, so old tickets stay refused) and is retried with the next authorization. |
+
+**An oversized audit log.** Earlier relays let `<devices>.audit.jsonl` grow with
+the number of accounts. A file over 32 MiB is never read whole, copied or
+deleted: at start the relay renames it to
+`<devices>.audit.jsonl.oversized-<unix seconds>`, goes on with the newest events
+from its last 24 MiB, and logs one warning
+(`alert=state_journal_set_aside`). Archive that file, then remove it: it keeps
+its space on the volume until you do. `GET /v1/audit` does not show what is only
+in there, and `CUA_RELAY_AUDIT_RETENTION_DAYS` does not apply to it. Erasing an
+account does reach it: the account's lines are blanked and its name is replaced
+in other accounts' lines, in place; the changed lines no longer verify. That
+reads the whole file, on a thread of its own after the erasure's other steps are
+under way, and goes on after a restart: accounts still to do wait, with their id
+and addresses, in `<devices>.audit-erasures.json`. Until it is done the erasure
+answers `"complete": false`. A copy you archived is yours to erase from.
 
 Every replaced file goes through a temp file (`.<name>.<uuid>.tmp`); startup
 removes the ones a killed process left (counted in
@@ -784,7 +802,11 @@ dashboards use it to tell a rollout from an outage. It carries no secret.
 `error`; at most one line per store per second, `since_last_line` counts
 the rest), `state volume write probe failed` (`alert=state_probe_failed`),
 `audit events dropped` (`alert=audit_event_dropped`, at 1, 2, 4, 8, ...
-drops), `pool write refused` (`alert=pool_write_refused`, at powers of two).
+drops), `state journal larger than its limit`
+(`alert=state_journal_set_aside`, once; see "An oversized audit log"),
+`too many live device sessions` (`alert=device_sessions_full`),
+`team audit logs at their limit` (`alert=team_audit_trimmed`),
+`pool write refused` (`alert=pool_write_refused`, at powers of two).
 
 **Alert on:**
 
@@ -822,9 +844,9 @@ in PostHog.
 |---|---|
 | Machine directory (`<state>`) | Until the machine is removed or the account erased. A machine that is offline stays registered. |
 | Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. The address a device asked to pair from is dropped when the request is decided, or within an hour of its code expiring. |
-| Device audit log | Last 5000 per account and at most `CUA_RELAY_AUDIT_RETENTION_DAYS` (400). |
-| Team audit log | Last 5000 per team and at most the same days. |
-| Device sessions | Until they expire (1 hour by default). |
+| Device audit log | Last 5000 per account, within 50 000 events and 24 MiB for all accounts together (oldest dropped first), and at most `CUA_RELAY_AUDIT_RETENTION_DAYS` (400). Dropped events can stay in the files until they rotate out. A file set aside as oversized stays until you remove it. |
+| Team audit log | Last 5000 per team, within 50 000 events and 16 MiB for all teams together (oldest dropped first), and at most the same days. |
+| Device sessions | Until they expire (1 hour by default), within the limits above. |
 | Pairing codes | Until 24 hours after they expire or are used. |
 | Grants (who reached what) | About 24 hours (the ticket lifetime plus 10 minutes). |
 | Mesh registry (`<state>.mesh.json`) | Node keys until 30 days offline. Endpoint addresses are never written to disk and are dropped from memory after `CUA_RELAY_MESH_ENDPOINT_RETENTION_DAYS` (7) offline. |

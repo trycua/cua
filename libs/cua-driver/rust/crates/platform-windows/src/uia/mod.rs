@@ -491,6 +491,30 @@ unsafe fn walk_client(
     }
     state.complete = client.complete;
     let whole_window = Walker { client };
+    // A context menu (`TrackPopupMenu`) is a separate, unowned `#32768`
+    // top-level window, so UIA places it under the desktop root instead of
+    // the app window. Walk it before the window itself so a large window
+    // cannot exhaust the element budget while the menu owns input.
+    // Owned menu-bar menus are already walked as part of `root_elem`.
+    for menu in popup_pid.map_or_else(Vec::new, crate::win32::visible_windows) {
+        if crate::win32::combo::class_name(menu as isize) != crate::foreground_hit::WIN32_MENU_CLASS
+            || crate::win32::window_owner(menu).is_some()
+            || crate::win32::active_menu_owner_root(menu) != Some(hwnd.0 as u64)
+            || !state.can_fetch()
+        {
+            continue;
+        }
+        match client
+            .automation
+            .ElementFromHandleBuildCache(HWND(menu as *mut _), &client.one)
+        {
+            Ok(root) => whole_window.walk_root(&root, &mut state),
+            Err(e) => {
+                tracing::debug!(target: "uia", "open menu unavailable: {e}");
+                state.mark_incomplete();
+            }
+        }
+    }
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate

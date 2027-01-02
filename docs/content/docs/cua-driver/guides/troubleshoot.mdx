@@ -20,7 +20,7 @@ usernames, paths, and process IDs: sanitize it before sharing.
 | `apps` lists no app | The daemon cannot see the desktop. On Windows over SSH, see [Windows over SSH](/cua-driver/guides/vms-and-remote#windows-over-ssh); on Linux, start `serve` inside the desktop session. |
 | No screenshot on macOS | Screen Recording is missing. Accessibility is needed for the list of controls and for all input. |
 | `screen_locked` | The screen is locked, so nothing can be captured or sent. Unlock it. |
-| The driver doesn't start after an update to 1.0 | An option, variable or policy file from an older version is still set. The message names it. See [Before updating to 1.0](/cua-driver/guides/operate#before-updating-to-10). |
+| The driver doesn't start after an update to 0.93.0 | An option, variable or policy file from an older version is still set. The message names it. See [Before updating to 0.93.0](/cua-driver/guides/operate#before-updating-to-0930). |
 | `permissions status` says it couldn't read Cua Driver's permissions | The app didn't answer. Run `cua-driver permissions grant`. |
 | Permission granted in System Settings but reported false | Stale grant: [reset it](#reset-stale-macos-permissions). |
 | System Settings names Cua Driver with an old version (for example `CuaDriver-0.34.0`), or `open` starts the wrong copy | Another copy of the app is registered with macOS. See [Extra copies of CuaDriver.app](#extra-copies-of-cuadriverapp). |

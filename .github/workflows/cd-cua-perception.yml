@@ -55,7 +55,7 @@ env:
   # Reviewed OmniParser icon-detect ONNX conversion. The bytes are verified
   # against the icon-detect entry in artifacts.lock.json before use.
   REVIEWED_MODEL_ASSET_ID: "571471639"
-  # A published Cua Driver that can install this worker. 1.0 removed the
+  # A published Cua Driver that can install this worker. 0.93.0 removed the
   # integration, so the release gate can't check the package with the newest.
   CONSUMER_DRIVER_VERSION: "0.91.1"
 
@@ -642,7 +642,7 @@ jobs:
 
           ## Install
 
-          Cua Perception is a separately licensed visual parser. Cua Driver $CONSUMER_DRIVER_VERSION and earlier can install it; Cua Driver 1.0 has no visual parser. Those versions download the archive for your platform (macOS arm64, Linux x64, or Windows x64), check the \`cua\` publisher signature and the archive digest, and install it:
+          Cua Perception is a separately licensed visual parser. Cua Driver $CONSUMER_DRIVER_VERSION and earlier can install it; Cua Driver 0.93.0 has no visual parser. Those versions download the archive for your platform (macOS arm64, Linux x64, or Windows x64), check the \`cua\` publisher signature and the archive digest, and install it:
 
           \`\`\`bash
           cua-driver perception install $VERSION

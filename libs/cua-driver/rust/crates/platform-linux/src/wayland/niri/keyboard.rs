@@ -27,6 +27,7 @@
 //! Chromium cuts a keysym's character to 16 bits, so it types a wrong
 //! character there whatever the input route.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
@@ -41,8 +42,9 @@ use wayland_client::protocol::{wl_keyboard, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use super::super::text_keys::{
-    chromium_receives, evdev_in, find_key, level_mods, refused, text_sym, with_line_feeds, xkb1,
-    Modifier, Xkb1, CHROMIUM_CODES,
+    chromium_receives, evdev_in, find_key, level_mods, modifier_chords, modifier_keys,
+    modifier_order, refused, text_sym, typing_modifiers, with_line_feeds, xkb1, Modifier, Xkb1,
+    CHROMIUM_CODES,
 };
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
@@ -61,12 +63,34 @@ const MAX_KEYMAP: u32 = 1024 * 1024;
 
 // ── Planning ─────────────────────────────────────────────────────────────────
 
-/// One key: its evdev code, and the layout and modifiers it is sent in.
+/// One key: its evdev code, the layout and modifiers it is sent in, and the
+/// modifier keys held around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     code: u32,
     modifiers: u32,
     group: u32,
+    /// Evdev keys in press order, one slot per real XKB modifier.
+    modifier_codes: [u32; 8],
+    modifier_count: u8,
+}
+
+impl Key {
+    fn new(code: u32, modifiers: u32, group: u32, order: &[u32]) -> Self {
+        let mut modifier_codes = [0; 8];
+        modifier_codes[..order.len()].copy_from_slice(order);
+        Self {
+            code,
+            modifiers,
+            group,
+            modifier_codes,
+            modifier_count: order.len() as u8,
+        }
+    }
+
+    fn modifier_codes(&self) -> &[u32] {
+        &self.modifier_codes[..usize::from(self.modifier_count)]
+    }
 }
 
 /// Consecutive keys typed with one keymap: niri's own when `extended` is
@@ -97,28 +121,73 @@ fn plan_text(xkb: &Xkb1, map: &str, group: u32, text: &str) -> Result<Vec<Part>>
         )));
     }
     let spare = spare_keys(&keymap).len();
-    split(xkb, &keymap, group, text, spare)?
+    let mut base = TextKeys::new(xkb, &keymap, group);
+    split(&mut base, text, spare)?
         .into_iter()
         .map(|(part, missing)| {
             if missing.is_empty() {
                 return Ok(Part {
-                    keys: characters(xkb, &keymap, group, part)?,
+                    keys: characters(&mut base, part)?,
                     extended: None,
                 });
             }
             let (extended, serialized) = extend(xkb, map, &keymap, &missing)?;
             Ok(Part {
-                keys: characters(xkb, &extended, group, part)?,
+                keys: characters(&mut TextKeys::new(xkb, &extended, group), part)?,
                 extended: Some(serialized),
             })
         })
         .collect()
 }
 
-fn characters(xkb: &Xkb1, keymap: &xkb::Keymap, group: u32, text: &str) -> Result<Vec<Key>> {
+/// A symbol's reachability and the available modifier keys are specific to
+/// one layout of one keymap. An extended map gets its own cache.
+struct TextKeys<'a> {
+    xkb: &'a Xkb1,
+    map: &'a xkb::Keymap,
+    group: u32,
+    plain: xkb::State,
+    known: HashMap<xkb::Keysym, Option<Key>>,
+    chords: Option<Vec<Vec<u32>>>,
+}
+
+impl<'a> TextKeys<'a> {
+    fn new(xkb: &'a Xkb1, map: &'a xkb::Keymap, group: u32) -> Self {
+        let mut plain = xkb::State::new(map);
+        plain.update_mask(0, 0, 0, 0, 0, group);
+        Self {
+            xkb,
+            map,
+            group,
+            plain,
+            known: HashMap::new(),
+            chords: None,
+        }
+    }
+
+    fn find(&mut self, sym: xkb::Keysym) -> Option<Key> {
+        *self.known.entry(sym).or_insert_with(|| {
+            let (map, group) = (self.map, self.group);
+            let (code, (order, depressed)) = find_key(self.xkb, map, group, sym, |code, mask| {
+                if mask == 0 {
+                    return (self.plain.key_get_one_sym(code) == sym)
+                        .then_some((0, (Vec::new(), 0)));
+                }
+                let chords = self
+                    .chords
+                    .get_or_insert_with(|| modifier_chords(map, group));
+                let (order, depressed) = typing_modifiers(map, group, 0, chords, code, sym)?;
+                Some((order.len() as u32, (order, depressed)))
+            })?;
+            Some(Key::new(code, depressed, group, &order))
+        })
+    }
+}
+
+fn characters(keys: &mut TextKeys<'_>, text: &str) -> Result<Vec<Key>> {
     text.chars()
         .map(|c| {
-            find(xkb, keymap, group, text_sym(xkb, c)?)
+            keys.find(text_sym(keys.xkb, c)?)
                 .ok_or_else(|| refused(format!("U+{:04X} is absent from the keymap", u32::from(c))))
         })
         .collect()
@@ -127,9 +196,7 @@ fn characters(xkb: &Xkb1, keymap: &xkb::Keymap, group: u32, text: &str) -> Resul
 /// `text` cut at character boundaries into parts, each with the distinct
 /// symbols the layout lacks, in order of use, at most `spare` of them.
 fn split<'t>(
-    xkb: &Xkb1,
-    keymap: &xkb::Keymap,
-    group: u32,
+    keys: &mut TextKeys<'_>,
     text: &'t str,
     spare: usize,
 ) -> Result<Vec<(&'t str, Vec<xkb::Keysym>)>> {
@@ -137,8 +204,10 @@ fn split<'t>(
     let (mut rest, mut start) = (text, 0);
     let mut missing = Vec::new();
     for (at, c) in text.char_indices() {
-        let sym = text_sym(xkb, c)?;
-        let present = find(xkb, keymap, group, sym).is_some_and(|key| chromium_receives(key.code));
+        let sym = text_sym(keys.xkb, c)?;
+        let present = keys
+            .find(sym)
+            .is_some_and(|key| chromium_receives(key.code));
         if present || missing.contains(&sym) {
             continue;
         }
@@ -300,19 +369,52 @@ fn compile(map: &str) -> Result<xkb::Keymap> {
         .ok_or_else(|| refused("niri supplied a keymap libxkbcommon cannot compile"))
 }
 
-/// The key and modifiers that type `sym` in layout `group`. A virtual keyboard
-/// sets niri's modifier state outright, so nothing else is on when the key goes.
-fn find(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<Key> {
+/// Named keys can use the virtual keyboard's mask even if the layout has
+/// no physical key that depresses one of the required modifiers.
+fn chord_key(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<Key> {
+    let mut state = xkb::State::new(map);
     let (code, modifiers) = find_key(xkb, map, group, sym, |code, modifiers| {
-        let mut state = xkb::State::new(map);
         state.update_mask(modifiers, 0, 0, 0, 0, group);
         (state.key_get_one_sym(code) == sym).then_some((modifiers.count_ones(), modifiers))
     })?;
-    Some(Key {
-        code,
-        modifiers,
-        group,
-    })
+    Some(Key::new(code, modifiers, group, &[]))
+}
+
+/// Hold the keys that supply the requested bits without adding any others.
+/// The full mask still goes out, including bits with no usable physical key.
+fn chord_modifiers(map: &xkb::Keymap, key: &mut Key) {
+    if key.modifiers == 0 {
+        return;
+    }
+    let mut covered = 0_u32;
+    let mut expected = 0;
+    let mut count = 0;
+    for (code, held) in modifier_keys(map, key.group, 0) {
+        if held & !key.modifiers != 0 || held & !covered == 0 {
+            continue;
+        }
+        // Cover the bits before excluding the final key. Ctrl+Control_L
+        // presses Control_L once and must not substitute Control_R.
+        covered |= held;
+        if code != key.code {
+            key.modifier_codes[count] = code;
+            count += 1;
+            expected |= held;
+        }
+        if covered == key.modifiers || count == key.modifier_codes.len() {
+            break;
+        }
+    }
+    let order = &mut key.modifier_codes[..count];
+    let valid = match order.len() {
+        0 => false,
+        // `modifier_keys` already proved a single key depresses `expected` cleanly.
+        1 => true,
+        _ => modifier_order(map, key.group, 0, order, |_, held| held == expected).is_some(),
+    };
+    if valid {
+        key.modifier_count = count as u8;
+    }
 }
 
 /// The key `name` (an X keysym name, exact or else in any case) with
@@ -326,11 +428,11 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[Modifier], name: &st
         .map(|flags| xkb::keysym_from_name(name, flags))
         .find(|sym| sym.raw() != 0)
         .ok_or_else(|| refused(format!("{name:?} is not a key name")))?;
-    let mut key = find(xkb, &keymap, group, sym)
+    let mut key = chord_key(xkb, &keymap, group, sym)
         .or_else(|| {
             (0..keymap.num_layouts())
                 .filter(|&other| other != group)
-                .find_map(|other| find(xkb, &keymap, other, sym))
+                .find_map(|other| chord_key(xkb, &keymap, other, sym))
         })
         .ok_or_else(|| refused(format!("key {name:?} is in no layout of niri's keymap")))?;
     for modifier in modifiers {
@@ -339,6 +441,7 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[Modifier], name: &st
             .checked_shl(keymap.mod_get_index(name))
             .ok_or_else(|| refused(format!("niri's keymap has no {name} modifier")))?;
     }
+    chord_modifiers(&keymap, &mut key);
     Ok(key)
 }
 
@@ -513,6 +616,69 @@ fn outcome(sent: Sent, total: usize, typed: Result<()>, finished: Result<()>) ->
     }
 }
 
+/// Low-level key and modifier sink: the virtual keyboard, or a recorder in tests.
+trait KeySink {
+    fn key(&mut self, code: u32, state: u32);
+    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32);
+}
+
+struct DeviceSink<'a> {
+    device: &'a ZwpVirtualKeyboardV1,
+    time_ms: u32,
+}
+
+impl KeySink for DeviceSink<'_> {
+    fn key(&mut self, code: u32, state: u32) {
+        self.device.key(self.time_ms, code, state);
+    }
+
+    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        self.device.modifiers(depressed, latched, locked, group);
+    }
+}
+
+/// Send `key` and its modifier keys to `sink`, tracking every key pressed in
+/// `pressed` for cleanup on failure. `current_group` tracks the layout the
+/// virtual keyboard last sent; `None` means a fresh device or keymap upload.
+fn emit_stroke(
+    sink: &mut impl KeySink,
+    pressed: &mut Vec<u32>,
+    current_group: &mut Option<u32>,
+    key: Key,
+    group: u32,
+) {
+    let modifiers = key.modifier_codes();
+    pressed.extend_from_slice(modifiers);
+    pressed.push(key.code);
+    // Fresh virtual keyboards and keymap uploads leave Smithay on group 0,
+    // which matches the client only when the active layout is already 0.
+    // Right Alt, for example, can mean Compose or Alt in group 0 and AltGr in group 1.
+    let known_group = (*current_group).or_else(|| (group == 0).then_some(0));
+    if !modifiers.is_empty() && known_group != Some(key.group) {
+        sink.modifiers(0, 0, 0, key.group);
+    }
+    // Press the keys first so their transitions can't cancel the mask.
+    // The mask also supplies modifiers with no usable physical key.
+    for &code in modifiers {
+        sink.key(code, KEY_PRESSED);
+    }
+    sink.modifiers(key.modifiers, 0, 0, key.group);
+    sink.key(key.code, KEY_PRESSED);
+    sink.key(key.code, KEY_RELEASED);
+    for &code in modifiers.iter().rev() {
+        sink.key(code, KEY_RELEASED);
+    }
+    sink.modifiers(0, 0, 0, group);
+    *current_group = Some(group);
+}
+
+/// Release any keys left tracked in `pressed` in reverse press order.
+fn release_pressed(sink: &mut impl KeySink, pressed: &mut Vec<u32>) {
+    for code in std::mem::take(pressed).into_iter().rev() {
+        sink.key(code, KEY_RELEASED);
+    }
+}
+
 /// What sends keys: the virtual keyboard, or a recorder in tests.
 trait Strokes {
     fn upload(&mut self, map: &str) -> Result<()>;
@@ -573,6 +739,8 @@ struct Keyboard<'a> {
     base: Keymap,
     /// Whether the device holds an extended keymap.
     extended: bool,
+    /// Layout group the virtual keyboard last sent, or `None` after bind/upload.
+    current_group: Option<u32>,
     pressed: Vec<u32>,
 }
 
@@ -615,6 +783,7 @@ impl<'a> Keyboard<'a> {
             device,
             base,
             extended: false,
+            current_group: None,
             pressed: Vec::new(),
         })
     }
@@ -624,15 +793,16 @@ impl<'a> Keyboard<'a> {
     /// the device. Runs on its own short deadline, after the call's.
     fn finish(mut self, group: u32) -> Result<()> {
         let deadline = Instant::now() + CLEANUP_CAP;
-        for code in std::mem::take(&mut self.pressed) {
-            self.device
-                .key(super::super::pointer::event_time_ms(), code, KEY_RELEASED);
-        }
+        let mut sink = DeviceSink {
+            device: &self.device,
+            time_ms: super::super::pointer::event_time_ms(),
+        };
+        release_pressed(&mut sink, &mut self.pressed);
         if self.extended {
             self.device
                 .keymap(1, self.base.file.as_fd(), self.base.size);
         }
-        self.device.modifiers(0, 0, 0, group);
+        sink.modifiers(0, 0, 0, group);
         let restored = self.client.roundtrip(Some(deadline));
         self.device.destroy();
         let flushed = self.client.queue.flush().context("flush to niri");
@@ -651,31 +821,29 @@ impl Strokes for Keyboard<'_> {
             .context("the extended keymap is too large")?;
         self.device.keymap(1, file.as_fd(), size);
         self.extended = true;
+        self.current_group = None;
         Ok(())
     }
 
     fn stroke(&mut self, key: Key, group: u32, deadline: Instant) -> Result<()> {
         // Nothing goes out once the tool call is over (see
         // `crate::input::action`).
-        let (device, queue) = (&self.device, &self.client.queue);
+        let (device, queue, pressed, current_group) = (
+            &self.device,
+            &self.client.queue,
+            &mut self.pressed,
+            &mut self.current_group,
+        );
         self.req
             .admit(|| {
-                device.modifiers(key.modifiers, 0, 0, key.group);
-                device.key(
-                    super::super::pointer::event_time_ms(),
-                    key.code,
-                    KEY_PRESSED,
-                );
-                device.key(
-                    super::super::pointer::event_time_ms(),
-                    key.code,
-                    KEY_RELEASED,
-                );
-                device.modifiers(0, 0, 0, group);
+                let mut sink = DeviceSink {
+                    device,
+                    time_ms: super::super::pointer::event_time_ms(),
+                };
+                emit_stroke(&mut sink, pressed, current_group, key, group);
                 queue.flush()
             })?
             .context("flush to niri")?;
-        self.pressed.push(key.code);
         self.client.roundtrip(Some(deadline))?;
         self.pressed.clear();
         Ok(())
@@ -736,9 +904,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wayland::text_keys::EVDEV_OFFSET;
 
     /// niri 26.04's keymap for `layout "us,de"`, as its `wl_keyboard` sends it.
     const US_DE: &str = include_str!("../../../tests/fixtures/niri-us-de.xkb");
+
+    /// Apply XKB options to the fixture without reading system XKB data.
+    fn remap(symbols: &str) -> String {
+        let (head, tail) = US_DE.split_at(symbols_end(US_DE).unwrap());
+        format!("{head}{symbols}\n{tail}")
+    }
+
+    fn one_part(map: &str, group: u32, text: &str) -> Part {
+        let [part] =
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), map, group, text).unwrap()).unwrap();
+        part
+    }
+
+    const COMPOSE_RALT: &str =
+        "replace key <RALT> { [ Multi_key ], actions[Group1] = [ NoAction() ] };";
 
     // Evdev codes `wtype` gives the first, 14th and 28th distinct characters
     // of a call, which Chromium reads as Escape, Backspace and Enter.
@@ -800,6 +984,93 @@ mod tests {
         assert_eq!(codes(0, "yz"), [21, 44]);
         assert_eq!(codes(1, "yz"), [44, 21]);
         assert_eq!(codes(1, "ä"), [40]);
+    }
+
+    #[test]
+    fn plain_text_reuses_symbol_lookups_without_scanning_modifiers() {
+        let map = compile(US_DE).unwrap();
+        let mut keys = TextKeys::new(xkb1().unwrap(), &map, 0);
+        let text = "abc abc";
+        split(&mut keys, text, 0).unwrap();
+        assert_eq!(keys.known.len(), 4);
+        let typed = characters(&mut keys, text).unwrap();
+        assert!(typed.iter().all(|key| key.modifier_codes().is_empty()));
+        assert_eq!(keys.known.len(), 4);
+        assert!(keys.chords.is_none());
+        assert_eq!(keys.find(xkb::Keysym::A).unwrap().modifier_codes(), [42]);
+        assert!(keys.chords.is_some());
+    }
+
+    #[test]
+    fn german_text_uses_left_win_when_right_alt_is_compose() {
+        // lv3:lwin_switch,compose:ralt
+        let map = remap(&format!(
+            "{COMPOSE_RALT}
+             replace key <LWIN> {{ [ ISO_Level3_Shift ], actions[Group1] = [ SetMods(modifiers = Mod5) ] }};"
+        ));
+        for (text, index, code) in [("a@b.de", 1, 16), ("€", 0, 18)] {
+            let part = one_part(&map, 1, text);
+            assert!(part.extended.is_none());
+            let key = part.keys[index];
+            assert_eq!((key.code, key.modifiers), (code, 1 << 7));
+            assert_eq!(key.modifier_codes(), [125]);
+            assert!(part
+                .keys
+                .iter()
+                .all(|key| !key.modifier_codes().contains(&100)));
+        }
+    }
+
+    #[test]
+    fn german_text_without_a_reachable_level_three_key_uses_a_plain_spare() {
+        let map = remap(COMPOSE_RALT);
+        let spare = spare_keys(&compile(&map).unwrap())[0].0;
+        for (text, index, symbol) in [("a@b.de", 1, '@'), ("€", 0, '€')] {
+            let part = one_part(&map, 1, text);
+            let extended = compile(part.extended.as_deref().unwrap()).unwrap();
+            let key = part.keys[index];
+            assert_eq!(key.code + EVDEV_OFFSET, spare.raw());
+            assert_eq!(key.modifiers, 0);
+            assert!(part.keys.iter().all(|key| key.modifier_codes().is_empty()));
+            let mut state = xkb::State::new(&extended);
+            state.update_mask(0, 0, 0, 0, 0, key.group);
+            assert_eq!(
+                state.key_get_one_sym(spare),
+                text_sym(xkb1().unwrap(), symbol).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_spare_still_works_when_there_are_no_chromium_spares() {
+        let map = r#"xkb_keymap {
+            xkb_keycodes { <AC01> = 38; <SPAR> = 92; };
+            xkb_types { type "ONE_LEVEL" { modifiers = none; }; };
+            xkb_compatibility {};
+            xkb_symbols { key <AC01> { [ a ] }; };
+        };"#;
+        let part = one_part(map, 0, "a€");
+        assert!(part.extended.is_some());
+        assert_eq!(part.keys[1].code, 84);
+        assert!(!chromium_receives(part.keys[1].code));
+    }
+
+    #[test]
+    fn altgr_is_pressed_before_shift_when_shift_would_select_compose() {
+        // lv3:ralt_switch_multikey
+        let map = remap(
+            "replace key <RALT> { [ ISO_Level3_Shift, Multi_key ],
+                actions[Group1] = [ SetMods(modifiers = Mod5), NoAction() ] };",
+        );
+        let part = one_part(&map, 1, "¡");
+        assert!(part.extended.is_none());
+        let key = part.keys[0];
+        assert_eq!((key.code, key.modifiers), (2, (1 << 7) | 1));
+        assert_eq!(key.modifier_codes(), [100, 42]);
+        assert_eq!(
+            plan_key(xkb1().unwrap(), &map, 1, &[], "exclamdown").unwrap(),
+            key
+        );
     }
 
     #[test]
@@ -907,10 +1178,350 @@ mod tests {
     }
 
     #[test]
+    fn chords_hold_real_modifier_keys_not_only_a_mask() {
+        for (modifier, expected) in [
+            (Modifier::Ctrl, 29),  // KEY_LEFTCTRL
+            (Modifier::Shift, 42), // KEY_LEFTSHIFT
+            (Modifier::Alt, 56),   // KEY_LEFTALT
+            (Modifier::Logo, 125), // KEY_LEFTMETA
+        ] {
+            let key = plan_key(xkb1().unwrap(), US_DE, 0, &[modifier], "c").unwrap();
+            assert_eq!(key.modifier_codes(), [expected], "{modifier:?}");
+        }
+        let multi = plan_key(
+            xkb1().unwrap(),
+            US_DE,
+            0,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "c",
+        )
+        .unwrap();
+        assert_eq!(multi.modifier_codes(), [29, 42]);
+        // German types € with AltGr+E (Mod5 -> KEY_RIGHTALT).
+        let euro = &plan_text(xkb1().unwrap(), US_DE, 1, "€").unwrap()[0].keys[0];
+        assert_eq!(euro.modifier_codes(), [100]);
+    }
+
+    #[test]
+    fn a_named_key_keeps_bits_with_no_physical_modifier() {
+        let map = remap(COMPOSE_RALT);
+        let euro = plan_key(xkb1().unwrap(), &map, 1, &[], "EuroSign").unwrap();
+        assert_eq!((euro.code, euro.modifiers), (18, 1 << 7));
+        assert!(euro.modifier_codes().is_empty());
+        let ctrl_euro = plan_key(xkb1().unwrap(), &map, 1, &[Modifier::Ctrl], "EuroSign").unwrap();
+        assert_eq!(ctrl_euro.modifiers, ctrl() | (1 << 7));
+        assert_eq!(ctrl_euro.modifier_codes(), [29]);
+    }
+
+    #[test]
+    fn control_follows_swapped_caps_lock_and_leaves_the_final_key_out() {
+        // ctrl:swapcaps
+        let map = remap(
+            "replace key <LCTL> { [ Caps_Lock ], actions[Group1] = [ LockMods(modifiers = Lock) ] };
+             replace key <CAPS> { [ Control_L ], actions[Group1] = [ SetMods(modifiers = Control) ] };",
+        );
+        let chord = |name| plan_key(xkb1().unwrap(), &map, 0, &[Modifier::Ctrl], name).unwrap();
+        let copy = chord("c");
+        assert_eq!(copy.modifier_codes(), [58]);
+        let caps = chord("Caps_Lock");
+        assert_eq!(caps.modifier_codes(), [58]);
+        assert_eq!(caps.code, 29);
+        let control = chord("Control_L");
+        assert_eq!((control.code, control.modifiers), (58, ctrl()));
+        assert!(control.modifier_codes().is_empty());
+        assert_pressed_once(control);
+    }
+
+    #[test]
+    fn control_uses_the_right_key_when_left_control_is_compose() {
+        let map = remap("replace key <LCTL> { [ Multi_key ], actions[Group1] = [ NoAction() ] };");
+        let copy = plan_key(xkb1().unwrap(), &map, 0, &[Modifier::Ctrl], "c").unwrap();
+        assert_eq!(copy.modifier_codes(), [97]);
+    }
+
+    #[test]
+    fn the_final_key_is_pressed_once_and_still_contributes_to_the_mask() {
+        use Modifier::{Ctrl, Shift};
+        for (modifiers, name, code, mask, order) in [
+            (&[Ctrl][..], "Control_L", 29, ctrl(), &[][..]),
+            (&[Shift][..], "Shift_L", 42, 1, &[][..]),
+            (&[Ctrl, Shift][..], "Control_L", 29, ctrl() | 1, &[42][..]),
+        ] {
+            let key = plan_key(xkb1().unwrap(), US_DE, 0, modifiers, name).unwrap();
+            assert_eq!((key.code, key.modifiers), (code, mask));
+            assert_eq!(key.modifier_codes(), order);
+            assert_pressed_once(key);
+        }
+    }
+
+    #[test]
+    fn a_chord_uses_only_the_mask_when_neither_press_order_works() {
+        let map = remap(
+            r#"replace key <LCTL> { type = "TWO_LEVEL", [ Control_L, Multi_key ],
+                actions[Group1] = [ SetMods(modifiers = Control), NoAction() ] };
+            replace key <LFSH> { type = "PC_CONTROL_LEVEL2", [ Shift_L, Multi_key ],
+                actions[Group1] = [ SetMods(modifiers = Shift), NoAction() ] };"#,
+        );
+        let key = plan_key(
+            xkb1().unwrap(),
+            &map,
+            0,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "c",
+        )
+        .unwrap();
+        assert_eq!(key.modifiers, ctrl() | 1);
+        assert!(key.modifier_codes().is_empty());
+    }
+
+    #[test]
+    fn a_sixth_modifier_is_available_to_shortcuts() {
+        let map = r#"xkb_keymap {
+            xkb_keycodes {
+                <LCTL> = 37; <LFSH> = 50; <LALT> = 64; <CAPS> = 66;
+                <RALT> = 108; <LWIN> = 133; <AB03> = 54;
+            };
+            xkb_types {
+                type "ONE_LEVEL" { modifiers = none; };
+                type "NEO" { modifiers = Shift+Mod3+Mod5; map[Shift+Mod3+Mod5] = Level2; };
+            };
+            xkb_compatibility {
+                interpret Any+AnyOf(all) { action = SetMods(modifiers = modMapMods); };
+            };
+            xkb_symbols {
+                key <AB03> { type = "NEO", [ c, EuroSign ] };
+                key <LCTL> { [ Control_L ] };        modifier_map Control { <LCTL> };
+                key <LFSH> { [ Shift_L ] };          modifier_map Shift { <LFSH> };
+                key <LALT> { [ Alt_L ] };            modifier_map Mod1 { <LALT> };
+                key <CAPS> { [ ISO_Level5_Shift ] }; modifier_map Mod3 { <CAPS> };
+                key <RALT> { [ ISO_Level3_Shift ] }; modifier_map Mod5 { <RALT> };
+                key <LWIN> { [ Super_L ] };          modifier_map Mod4 { <LWIN> };
+            };
+        };"#;
+        let logo = plan_key(xkb1().unwrap(), map, 0, &[Modifier::Logo], "c").unwrap();
+        assert_eq!(logo.modifier_codes(), [125]);
+        let all = plan_key(
+            xkb1().unwrap(),
+            map,
+            0,
+            &[Modifier::Ctrl, Modifier::Alt, Modifier::Logo],
+            "EuroSign",
+        )
+        .unwrap();
+        assert_eq!(all.modifier_codes(), [29, 42, 56, 58, 100, 125]);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum WireEvent {
+        Key(u32, u32),
+        Modifiers(u32, u32),
+    }
+
+    #[derive(Default)]
+    struct WireRecorder(Vec<WireEvent>);
+
+    impl KeySink for WireRecorder {
+        fn key(&mut self, code: u32, state: u32) {
+            self.0.push(WireEvent::Key(code, state));
+        }
+
+        fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+            assert_eq!((latched, locked), (0, 0));
+            self.0.push(WireEvent::Modifiers(depressed, group));
+        }
+    }
+
+    fn assert_pressed_once(key: Key) {
+        let mut sink = WireRecorder::default();
+        emit_stroke(&mut sink, &mut Vec::new(), &mut None, key, key.group);
+        let transitions: Vec<_> = sink
+            .0
+            .into_iter()
+            .filter_map(|event| match event {
+                WireEvent::Key(code, state) if code == key.code => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(transitions, [KEY_PRESSED, KEY_RELEASED]);
+    }
+
+    #[test]
+    fn stroke_presses_modifiers_before_mask_and_clears_back_to_active_group() {
+        // `grave` is absent from German (group 1), so it goes out in US (group 0)
+        // and must clear the mask back to active group 1 afterward.
+        let key = plan_key(
+            xkb1().unwrap(),
+            US_DE,
+            1,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "grave",
+        )
+        .unwrap();
+        assert_eq!(key.group, 0);
+        let mut sink = WireRecorder::default();
+        let mut pressed = Vec::new();
+        let mut current_group = Some(1);
+        emit_stroke(&mut sink, &mut pressed, &mut current_group, key, 1);
+        assert_eq!(current_group, Some(1));
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Modifiers(0, 0),
+                WireEvent::Key(29, KEY_PRESSED),
+                WireEvent::Key(42, KEY_PRESSED),
+                WireEvent::Modifiers(key.modifiers, 0),
+                WireEvent::Key(41, KEY_PRESSED),
+                WireEvent::Key(41, KEY_RELEASED),
+                WireEvent::Key(42, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
+        assert_eq!(pressed, [29, 42, 41]);
+    }
+
+    #[test]
+    fn a_non_zero_group_primes_layout_after_bind_or_upload_then_skips_redundant_switches() {
+        let key = plan_key(xkb1().unwrap(), US_DE, 1, &[], "EuroSign").unwrap();
+        let mut sink = WireRecorder::default();
+        let mut current_group = None;
+        // First stroke on a fresh device or after a keymap upload must select group 1
+        // before pressing Right Alt (which is Alt_R/Compose in group 0).
+        emit_stroke(&mut sink, &mut Vec::new(), &mut current_group, key, 1);
+        assert_eq!(current_group, Some(1));
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Modifiers(0, 1),
+                WireEvent::Key(100, KEY_PRESSED),
+                WireEvent::Modifiers(1 << 7, 1),
+                WireEvent::Key(18, KEY_PRESSED),
+                WireEvent::Key(18, KEY_RELEASED),
+                WireEvent::Key(100, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
+        // Once the virtual keyboard is known to be in group 1, the next stroke
+        // starts directly with the modifier key.
+        sink.0.clear();
+        emit_stroke(&mut sink, &mut Vec::new(), &mut current_group, key, 1);
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Key(100, KEY_PRESSED),
+                WireEvent::Modifiers(1 << 7, 1),
+                WireEvent::Key(18, KEY_PRESSED),
+                WireEvent::Key(18, KEY_RELEASED),
+                WireEvent::Key(100, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_zero_stroke_starts_with_the_modifier_key_even_when_fresh() {
+        let key = plan_key(xkb1().unwrap(), US_DE, 0, &[Modifier::Ctrl], "c").unwrap();
+        let mut sink = WireRecorder::default();
+        let mut current_group = None;
+        emit_stroke(&mut sink, &mut Vec::new(), &mut current_group, key, 0);
+        assert_eq!(current_group, Some(0));
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Key(29, KEY_PRESSED),
+                WireEvent::Modifiers(ctrl(), 0),
+                WireEvent::Key(46, KEY_PRESSED),
+                WireEvent::Key(46, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
+                WireEvent::Modifiers(0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_symbol_on_its_own_modifier_key_uses_alternate_modifier_or_spare_key() {
+        // Without another Mod5 key in group 0, `<AC04>` (evdev 33) latching Mod5
+        // and typing `f` on level 3 spills `f` onto a spare key instead of
+        // pressing 33 twice.
+        let solo = remap(
+            r#"replace key <AC04> {
+                type = "FOUR_LEVEL",
+                symbols[Group1] = [ ISO_Level3_Latch, ISO_Level3_Latch, f, F ],
+                actions[Group1] = [ LatchMods(modifiers = Mod5), LatchMods(modifiers = Mod5), NoAction(), NoAction() ]
+            };"#,
+        );
+        let [part] =
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), &solo, 0, "fo").unwrap()).unwrap();
+        assert!(part.extended.is_some());
+        let f_key = part.keys[0];
+        assert!(f_key.modifier_codes().is_empty());
+        assert_ne!(f_key.code, 33);
+        assert_pressed_once(f_key);
+
+        // With `<RALT>` (evdev 100) also depressing Mod5 in German (group 1),
+        // like `de` with `lv3:9_switch_isolated`, `]` on `<AE09>` (evdev 10)
+        // uses `<RALT>` (100) without duplicating key 10 or extending the map.
+        let shared = remap(
+            r#"replace key <AE09> {
+                type = "FOUR_LEVEL",
+                symbols[Group2] = [ ISO_Level3_Shift, parenright, bracketright, plusminus ],
+                actions[Group2] = [ SetMods(modifiers = Mod5), NoAction(), NoAction(), NoAction() ]
+            };"#,
+        );
+        let [part] =
+            <[Part; 1]>::try_from(plan_text(xkb1().unwrap(), &shared, 1, "a]b").unwrap()).unwrap();
+        assert!(part.extended.is_none());
+        let bracket = part.keys[1];
+        assert_eq!(bracket.code, 10);
+        assert_eq!(bracket.modifier_codes(), [100]);
+        assert_pressed_once(bracket);
+    }
+
+    #[test]
+    fn failed_stroke_releases_tracked_modifiers_and_key_in_reverse_order() {
+        let key = plan_key(
+            xkb1().unwrap(),
+            US_DE,
+            0,
+            &[Modifier::Ctrl, Modifier::Shift],
+            "c",
+        )
+        .unwrap();
+        let mut send = WireRecorder::default();
+        let mut pressed = Vec::new();
+        emit_stroke(&mut send, &mut pressed, &mut None, key, 0);
+        // Simulate flush or roundtrip failing before `pressed.clear()`.
+        let mut cleanup = WireRecorder::default();
+        release_pressed(&mut cleanup, &mut pressed);
+        assert!(pressed.is_empty());
+        assert_eq!(
+            cleanup.0,
+            [
+                WireEvent::Key(46, KEY_RELEASED),
+                WireEvent::Key(42, KEY_RELEASED),
+                WireEvent::Key(29, KEY_RELEASED),
+            ]
+        );
+    }
+
+    #[test]
     fn a_key_the_active_layout_lacks_goes_out_in_one_that_has_it() {
         // German has no plain `grave` keysym (only a dead key).
         let grave = plan_key(xkb1().unwrap(), US_DE, 1, &[], "grave").unwrap();
         assert_eq!((grave.code, grave.group), (41, 0));
+        // Without a physical modifier there is no need for a separate
+        // layout change before setting the mask.
+        let mut sink = WireRecorder::default();
+        emit_stroke(&mut sink, &mut Vec::new(), &mut None, grave, 1);
+        assert_eq!(
+            sink.0,
+            [
+                WireEvent::Modifiers(0, 0),
+                WireEvent::Key(41, KEY_PRESSED),
+                WireEvent::Key(41, KEY_RELEASED),
+                WireEvent::Modifiers(0, 1),
+            ]
+        );
     }
 
     #[test]

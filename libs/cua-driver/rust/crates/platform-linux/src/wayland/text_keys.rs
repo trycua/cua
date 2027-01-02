@@ -208,6 +208,11 @@ pub(in crate::wayland) fn find_key<T>(
                     modifiers,
                     evdev,
                 );
+                // Codes are visited in order. No later level or key can beat
+                // an unmodified main key, so don't probe its other modifiers.
+                if rank == (false, false, 0, evdev) {
+                    return Some((evdev, answer));
+                }
                 if best.as_ref().is_none_or(|(known, _)| rank < *known) {
                     best = Some((rank, answer));
                 }
@@ -217,34 +222,74 @@ pub(in crate::wayland) fn find_key<T>(
     best.map(|((_, _, _, evdev), answer)| (evdev, answer))
 }
 
-/// The ways to hold modifiers in layout `group` while typing, fewest keys first,
-/// including none: combinations of keys every app receives whose press only sets
-/// modifiers while it is down. A key that locks, latches or changes the layout is
-/// left out, so typing never moves the user's keyboard state, and so are the
-/// modifiers apps read as commands. Keys on the main typing block go first, and
-/// each modifier takes one key.
-#[cfg(feature = "portal-input")]
-pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<Vec<u32>> {
-    /// More than any real layout has: Shift, AltGr and a level 5 key.
-    const MOST_MODIFIER_KEYS: usize = 5;
-    let commands = command_modifiers(map);
-    let mut found: Vec<(u32, u32)> = (map.min_keycode().raw().max(EVDEV_OFFSET)
-        ..=map.max_keycode().raw())
-        .filter(|raw| chromium_receives(raw - EVDEV_OFFSET))
-        .filter_map(|raw| {
-            let mut state = xkb::State::new(map);
-            state.update_mask(0, 0, 0, 0, 0, group);
-            state.update_key(xkb::Keycode::new(raw), xkb::KeyDirection::Down);
-            let held = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
-            let sticky = state.serialize_mods(xkb::STATE_MODS_LATCHED)
-                | state.serialize_mods(xkb::STATE_MODS_LOCKED);
-            (held != 0
-                && held & commands == 0
-                && sticky == 0
-                && state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE) == group)
-                .then_some((raw - EVDEV_OFFSET, held))
-        })
-        .collect();
+fn state_in_group(map: &xkb::Keymap, group: u32, locked: u32) -> xkb::State {
+    let mut state = xkb::State::new(map);
+    state.update_mask(0, 0, locked, 0, 0, group);
+    state
+}
+
+/// Keycodes in `map` whose evdev code Chromium receives, in ascending order.
+fn chromium_keycodes(map: &xkb::Keymap) -> impl Iterator<Item = xkb::Keycode> {
+    let min = map.min_keycode().raw().saturating_sub(EVDEV_OFFSET);
+    let max = map.max_keycode().raw().checked_sub(EVDEV_OFFSET);
+    CHROMIUM_CODES.into_iter().flat_map(move |range| {
+        let (start, end) = match max {
+            Some(max) => ((*range.start()).max(min), (*range.end()).min(max)),
+            None => (1, 0),
+        };
+        (start..=end).map(|evdev| xkb::Keycode::new(evdev + EVDEV_OFFSET))
+    })
+}
+
+/// One evdev key per distinct mask it depresses in this layout, preferring
+/// the main typing block. Ignore presses that change locks or layout, or
+/// hold any of the excluded modifiers.
+pub(in crate::wayland) fn modifier_keys(
+    map: &xkb::Keymap,
+    group: u32,
+    exclude: u32,
+) -> Vec<(u32, u32)> {
+    modifier_keys_except(map, group, exclude, None)
+}
+
+fn modifier_keys_except(
+    map: &xkb::Keymap,
+    group: u32,
+    exclude: u32,
+    skip_evdev: Option<u32>,
+) -> Vec<(u32, u32)> {
+    let mut state = state_in_group(map, group, 0);
+    let mut found = Vec::new();
+    for code in chromium_keycodes(map) {
+        let evdev = code.raw() - EVDEV_OFFSET;
+        if skip_evdev == Some(evdev) {
+            continue;
+        }
+        let changed = state.update_key(code, xkb::KeyDirection::Down);
+        if changed == 0 {
+            continue;
+        }
+        let held = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
+        let sticky = state.serialize_mods(xkb::STATE_MODS_LATCHED)
+            | state.serialize_mods(xkb::STATE_MODS_LOCKED);
+        let layout = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+        if sticky == 0 && layout == group {
+            if held != 0 && held & exclude == 0 {
+                found.push((evdev, held));
+            }
+            // LatchMods can leave a modifier latched only on release. Reuse
+            // the state only when the next probe will start clean.
+            state.update_key(code, xkb::KeyDirection::Up);
+            if state.serialize_mods(
+                xkb::STATE_MODS_DEPRESSED | xkb::STATE_MODS_LATCHED | xkb::STATE_MODS_LOCKED,
+            ) == 0
+                && state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE) == group
+            {
+                continue;
+            }
+        }
+        state = state_in_group(map, group, 0);
+    }
     found.sort_by_key(|&(evdev, _)| (!is_typing_key(evdev), evdev));
     let mut keys: Vec<(u32, u32)> = Vec::new();
     for (evdev, held) in found {
@@ -252,6 +297,18 @@ pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<
             keys.push((evdev, held));
         }
     }
+    keys
+}
+
+/// Ways to hold typing modifiers, fewest keys first, including none. Leave
+/// out modifiers apps read as commands and bound the number of subsets.
+pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<Vec<u32>> {
+    modifier_chords_except(map, group, None)
+}
+
+fn modifier_chords_except(map: &xkb::Keymap, group: u32, skip_evdev: Option<u32>) -> Vec<Vec<u32>> {
+    const MOST_MODIFIER_KEYS: usize = 5;
+    let mut keys = modifier_keys_except(map, group, command_modifiers(map), skip_evdev);
     keys.truncate(MOST_MODIFIER_KEYS);
     let mut chords: Vec<Vec<u32>> = (0..1_u32 << keys.len())
         .map(|subset| {
@@ -264,6 +321,87 @@ pub(in crate::wayland) fn modifier_chords(map: &xkb::Keymap, group: u32) -> Vec<
         .collect();
     chords.sort_by_key(Vec::len);
     chords
+}
+
+/// Try both press orders, keeping the one that works and its depressed mask.
+/// Shift held first can turn an AltGr key into Multi_key, for example.
+pub(in crate::wayland) fn modifier_order(
+    map: &xkb::Keymap,
+    group: u32,
+    locked: u32,
+    keys: &mut [u32],
+    accepts: impl Fn(&xkb::State, u32) -> bool,
+) -> Option<u32> {
+    let check = |order: &[u32]| {
+        let mut state = state_in_group(map, group, locked);
+        for &key in order {
+            state.update_key(
+                xkb::Keycode::new(key + EVDEV_OFFSET),
+                xkb::KeyDirection::Down,
+            );
+        }
+        let depressed = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
+        (state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE) == group
+            && state.serialize_mods(xkb::STATE_MODS_LATCHED) == 0
+            && state.serialize_mods(xkb::STATE_MODS_LOCKED) == locked
+            && accepts(&state, depressed))
+        .then_some(depressed)
+    };
+    match check(keys) {
+        None if keys.len() > 1 => {
+            keys.reverse();
+            check(keys)
+        }
+        result => result,
+    }
+}
+
+/// The shortest chord that types `sym` on `code` with the given locks.
+/// Rejects chords that hold `code` itself so one key never transitions twice,
+/// and falls back to rediscovering modifier keys without `code` when a
+/// preferred key collides with the target.
+pub(in crate::wayland) fn typing_modifiers(
+    map: &xkb::Keymap,
+    group: u32,
+    locked: u32,
+    chords: &[Vec<u32>],
+    code: xkb::Keycode,
+    sym: xkb::Keysym,
+) -> Option<(Vec<u32>, u32)> {
+    let target = code.raw().checked_sub(EVDEV_OFFSET);
+    let try_chords = |chords: &[Vec<u32>]| {
+        let mut collided_len = None;
+        let found = chords.iter().find_map(|chord| {
+            if target.is_some_and(|evdev| chord.contains(&evdev)) {
+                collided_len.get_or_insert(chord.len());
+                return None;
+            }
+            let mut order = chord.clone();
+            let depressed = modifier_order(map, group, locked, &mut order, |state, _| {
+                state.key_get_one_sym(code) == sym
+            })?;
+            Some((order, depressed))
+        });
+        (found, collided_len)
+    };
+    let (found, collided_len) = try_chords(chords);
+    if let Some(min_collided) = collided_len {
+        if found
+            .as_ref()
+            .is_none_or(|(order, _)| order.len() > min_collided)
+        {
+            let alt = modifier_chords_except(map, group, target);
+            if let (Some(better), _) = try_chords(&alt) {
+                if found
+                    .as_ref()
+                    .is_none_or(|(order, _)| better.0.len() < order.len())
+                {
+                    return Some(better);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A modifier a chord can hold, and what each keyboard route calls it.
@@ -512,6 +650,76 @@ pub(super) fn us_key(byte: u8) -> Option<(u32, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_modifiers_excludes_chords_containing_the_target_key() {
+        let map = xkb::Keymap::compile(
+            r#"xkb_keymap {
+                xkb_keycodes { <AC04> = 41; <RALT> = 108; };
+                xkb_types {
+                    type "ONE_LEVEL" { modifiers = none; };
+                    type "THREE_LEVEL" {
+                        modifiers = Shift+Mod5;
+                        map[Shift] = Level2;
+                        map[Mod5] = Level3;
+                    };
+                };
+                xkb_compatibility {
+                    interpret Any+AnyOf(all) { action = SetMods(modifiers = modMapMods); };
+                };
+                xkb_symbols {
+                    key <AC04> {
+                        type = "THREE_LEVEL",
+                        [ ISO_Level3_Latch, ISO_Level3_Latch, f ],
+                        actions[Group1] = [ LatchMods(modifiers = Mod5), LatchMods(modifiers = Mod5), NoAction() ]
+                    };
+                    key <RALT> { [ ISO_Level3_Shift ] };
+                    modifier_map Mod5 { <RALT> };
+                };
+            };"#,
+        )
+        .unwrap();
+        let f_code = xkb::Keycode::new(41);
+        let mod5 = 1_u32 << map.mod_get_index("Mod5");
+        // Generated chords pick <AC04> (33) over <RALT> (100) because 33 is on
+        // the main typing block; typing_modifiers rediscovers <RALT> (100) on collision.
+        let generated = modifier_chords(&map, 0);
+        assert_eq!(generated, [vec![], vec![33]]);
+        assert_eq!(
+            typing_modifiers(&map, 0, 0, &generated, f_code, xkb::Keysym::f),
+            Some((vec![100], mod5))
+        );
+    }
+
+    #[test]
+    fn a_modifier_that_latches_on_release_does_not_taint_the_next_probe() {
+        let map = xkb::Keymap::compile(
+            r#"xkb_keymap {
+                xkb_keycodes { <LAT> = 36; <LCTL> = 37; <LFSH> = 50; };
+                xkb_types { type "ONE_LEVEL" { modifiers = none; }; };
+                xkb_compatibility {};
+                xkb_symbols {
+                    key <LAT>  { [ ISO_Level3_Latch ], actions[Group1] = [ LatchMods(modifiers = Mod5) ] };
+                    key <LCTL> { [ Control_L ], actions[Group1] = [ SetMods(modifiers = Control) ] };
+                    key <LFSH> { [ Shift_L ], actions[Group1] = [ SetMods(modifiers = Shift) ] };
+                };
+            };"#,
+        )
+        .unwrap();
+        let bit = |name| 1_u32 << map.mod_get_index(name);
+        let mut state = xkb::State::new(&map);
+        state.update_key(xkb::Keycode::new(36), xkb::KeyDirection::Down);
+        state.update_key(xkb::Keycode::new(36), xkb::KeyDirection::Up);
+        assert_eq!(state.serialize_mods(xkb::STATE_MODS_LATCHED), bit("Mod5"));
+        assert_eq!(
+            modifier_keys(&map, 0, 0),
+            [(28, bit("Mod5")), (29, bit("Control")), (42, bit("Shift"))]
+        );
+        assert_eq!(
+            modifier_chords(&map, 0),
+            [vec![], vec![28], vec![42], vec![28, 42]]
+        );
+    }
 
     #[test]
     fn a_missing_library_names_the_requirement() {

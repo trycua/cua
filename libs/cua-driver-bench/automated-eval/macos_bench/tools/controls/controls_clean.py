@@ -42,7 +42,8 @@ def find(st, role, name=None):
         m = re.search(r"\[(\d+)\] (AX\w+)(?: \"([^\"]*)\")?(?: = \"([^\"]*)\")?", line)
         if not m or m.group(2) != role:
             continue
-        paren = re.search(r"\(([^)]*)\)\s*(\[|$)", line)
+        # A driver with tree_escaping prints (description "text"), others (text).
+        paren = re.search(r"\((?:description \")?([^)\"]*)\"?\)\s*(\[|$)", line)
         label = " ".join(x for x in (m.group(3), m.group(4), paren.group(1) if paren else "") if x)
         if name is not None and not re.search(name, label, re.I):
             continue

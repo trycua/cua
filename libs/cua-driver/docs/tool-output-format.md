@@ -35,6 +35,37 @@ records in `structuredContent` and can attach a PNG as image content. A
 multimodal harness interprets the image; Cua Driver does not OCR it or assign
 task meaning.
 
+Rows in `tree_markdown` and `tree_diff` hold text that an app controls (names,
+values, descriptions, identifiers, help, placeholders, action names) in double
+quotes, escaped as in a JSON string:
+
+```text
+- [3] AXButton "Say \"hi\"" (description "Two\nlines") [id="greet" actions=["press"]]
+```
+
+A row is always one line, so app text cannot pass for another row or for a line
+of a diff. A role is bare unless it holds a character that means something in a
+row; then it is quoted too. `tree_escaping: 1` in `structuredContent` says that
+rows are written this way. Earlier drivers leave the field out: their rows are
+not escaped, `id` and action names are bare, and macOS and Windows print a
+description as `(text)`. A `query` matches app text as the app wrote it or as
+the row escapes it, but not syntax from before, such as `id=greet`.
+
+A `since` read also returns its changes as structured rows in `tree_changes`:
+
+```json
+[
+  {"change": "added", "element_index": 4, "row": "[4] AXButton \"Save\""},
+  {"change": "removed", "element_index": 7, "row": "[7] AXButton \"Undo\""},
+  {"change": "reindexed", "element_index": 5, "last_element_index": 6, "new_element_index": 6}
+]
+```
+
+`change` is `added`, `changed`, `removed` or `reindexed`. Indices of `removed`
+rows, and `element_index` and `last_element_index` of `reindexed`, are those of
+the baseline. The list is empty for `no_change`. Programs should read it rather
+than parse `tree_diff`.
+
 The `get_window_state` text header repeats the published `snapshot_id`
 (`window_id=… pid=… snapshot_id=s…`), so a model whose client shows it only
 text content can form `element_token: "<snapshot_id>:N"` from a row `[N]` in
@@ -57,14 +88,14 @@ native walk does not make that projection exhaustive.
 `elements` holds addressable rows only. With `tree_format: "elements"` or
 `"both"`, `get_window_state` also returns `observations`: the display-only
 rows of the same walk (static text, labels, read-only values) with `role`,
-`depth`, `label`, `value`, `frame` and `parent_index`, but no `element_index`
-or `element_token`. No action tool accepts them. A `query` keeps the
-observations whose role, label or value contains it. The list stops at 500
+`depth`, `label`, `value`, `description`, `help`, `frame` and `parent_index`,
+but no `element_index` or `element_token`. No action tool accepts them. A
+`query` keeps the observations whose role or one of these texts contains it. The list stops at 500
 rows and then carries `observations_truncated: true`. A platform that cannot
 observe these rows leaves `observations` out, which means not observed, never
 empty. Treat a missing element as absent only when the walk is complete and
-`observations` is present and not truncated. Values are verbatim, including
-bidi marks such as U+200E.
+`observations` is present and not truncated. Values in
+structured rows are verbatim, including bidi marks such as U+200E.
 
 Rows in `elements` and `observations` carry `automation_id` when the platform
 reports a stable control id: the UIA `AutomationId` on Windows, `AXIdentifier`

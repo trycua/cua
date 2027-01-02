@@ -5,10 +5,13 @@
 //! changes the index space, or needs a second walk for a filtered response.
 
 mod line;
+mod quoted;
 mod shown;
 mod text;
 pub mod walk;
 
+pub use quoted::{escape, only_quoted, segments, unescape, TREE_ESCAPING};
+pub(crate) use quoted::{Quoted, Role};
 pub use shown::{RowNote, RowText, TreeText, Unread};
 pub use text::TextColumns;
 
@@ -97,9 +100,20 @@ impl Node<'_> {
         self.value.filter(|s| !s.is_empty())
     }
 
+    /// The help as the structured rows report it.
+    fn help(&self) -> Option<&str> {
+        let help = self.help.or(self.native_help);
+        help.filter(|s| !s.trim().is_empty())
+    }
+
+    fn description(&self) -> Option<&str> {
+        self.description.filter(|s| !s.trim().is_empty())
+    }
+
     /// Whether [`Self::observation`] has a row for this node.
     fn is_observation(&self) -> bool {
-        self.index.is_none() && (self.label.is_some() || self.value().is_some())
+        let texts = [self.label, self.value(), self.description(), self.help()];
+        self.index.is_none() && texts.iter().any(Option::is_some)
     }
 
     /// Whether the Markdown may show less of this row than the row says.
@@ -119,6 +133,8 @@ impl Node<'_> {
             automation_id: self.id().map(str::to_owned),
             label: self.label.map(str::to_owned),
             value: self.value().map(str::to_owned),
+            description: self.description().map(str::to_owned),
+            help: self.help().map(str::to_owned),
             frame: self.frame.as_ref().and_then(Frame::coordinates),
             parent_index: self.parent.map(|i| i as u64),
             in_web_content: self.in_web_content.then_some(true),
@@ -236,7 +252,13 @@ impl<'q> Projection<'q> {
                 observations.extend(node.observation());
             } else if observed < MAX_OBSERVATIONS && node.is_observation() {
                 // The rows that `publish_observations` keeps.
-                let texts = [Some(node.role), node.label, node.value()];
+                let texts = [
+                    Some(node.role),
+                    node.label,
+                    node.value(),
+                    node.description(),
+                    node.help(),
+                ];
                 if matcher
                     .as_ref()
                     .is_none_or(|query| query.matches_any(texts))
@@ -270,6 +292,7 @@ impl<'q> Projection<'q> {
         out["returned_element_count"] = returned.into();
         out["elements_complete"] = complete.into();
         out["tree_markdown"] = markdown.into();
+        out["tree_escaping"] = TREE_ESCAPING.into();
         if platform == Platform::Macos && self.query.is_some() {
             out["filtered_element_count"] = returned.into();
         }
@@ -412,6 +435,43 @@ mod tests {
             (Some(0), Some("Help"), Some(true)),
         ];
         assert!(menu_matches(&path(&["Help"]), rows).is_empty());
+    }
+
+    #[test]
+    fn a_row_without_an_index_reports_its_description_and_help() {
+        let row = |description, help, native_help| {
+            let node = Node {
+                role: "AXGroup",
+                description,
+                help,
+                native_help,
+                ..Default::default()
+            };
+            node.observation()
+        };
+        let both = row(Some("Two\nlines"), Some("Trimmed"), Some(" Trimmed ")).unwrap();
+        assert_eq!(both.description.as_deref(), Some("Two\nlines"));
+        assert_eq!(both.help.as_deref(), Some("Trimmed"));
+        assert_eq!(both.label, None);
+        let help = row(None, None, Some("Only the row's help")).unwrap();
+        assert_eq!(help.help.as_deref(), Some("Only the row's help"));
+        assert!(row(Some(" "), None, Some("\n")).is_none());
+
+        let nodes = || {
+            [Node {
+                role: "AXGroup",
+                description: Some("Swipe left"),
+                ..Default::default()
+            }]
+        };
+        let found = |query| {
+            let projection = Projection::new(nodes(), None, Some(query), None, false);
+            let mut out = json!({});
+            projection.publish(&mut out, Platform::Macos, String::new(), true);
+            assert_eq!(out["tree_escaping"], TREE_ESCAPING);
+            out["observations"].as_array().unwrap().len()
+        };
+        assert_eq!((found("swipe"), found("absent")), (1, 0));
     }
 
     #[test]

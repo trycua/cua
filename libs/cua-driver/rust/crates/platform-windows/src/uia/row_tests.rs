@@ -94,12 +94,12 @@ fn a_text_row_marks_password_fields_only() {
     n.is_password = Some(true);
     assert_eq!(
         &*n.row().text(PLATFORM),
-        "- [1] Edit \"Password\" [password actions=[set_value]]"
+        "- [1] Edit \"Password\" [password actions=[\"set_value\"]]"
     );
     n.is_password = Some(false);
     assert_eq!(
         &*n.row().text(PLATFORM),
-        "- [1] Edit \"Password\" [actions=[set_value]]"
+        "- [1] Edit \"Password\" [actions=[\"set_value\"]]"
     );
 
     n.element_index = None;
@@ -114,7 +114,7 @@ fn a_text_row_marks_password_fields_only() {
     n.enabled = Some(false);
     assert_eq!(
         &*n.row().text(PLATFORM),
-        "- Edit \"Password\" [id=lock enabled=false selected=false]"
+        "- Edit \"Password\" [id=\"lock\" enabled=false selected=false]"
     );
 }
 

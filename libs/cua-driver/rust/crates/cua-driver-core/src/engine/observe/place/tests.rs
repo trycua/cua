@@ -168,14 +168,14 @@ fn an_odd_pixel_origin_maps_the_frame_to_the_capture_origin() {
 #[test]
 fn rows_gain_centre_and_size_from_screenshot_frames() {
     let md =
-        "- [0] frame \"A\"\n  - [1] push button \"Share\" [actions=[click]]\n  - label \"x\"\n";
+        "- [0] frame \"A\"\n  - [1] push button \"Share\" [actions=[\"click\"]]\n  - label \"x\"\n";
     let elements = vec![
         json!({"element_index": 1, "screenshot_frame": {"x": 100, "y": 40, "w": 60, "h": 20}}),
         json!({"element_index": 7}),
     ];
     let out = annotate_markdown_with_frames(md, &elements, &[]).unwrap();
     assert!(
-        out.contains("[1] push button \"Share\" [actions=[click]] @(130,50) 60x20\n"),
+        out.contains("[1] push button \"Share\" [actions=[\"click\"]] @(130,50) 60x20\n"),
         "{out}"
     );
     assert!(out.contains("- [0] frame \"A\"\n"), "{out}");

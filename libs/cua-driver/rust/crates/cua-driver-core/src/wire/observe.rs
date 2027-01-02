@@ -15,7 +15,7 @@ pub(crate) use window::{closing, silent_tree, window_response, ResponseParts};
 
 use super::{append_overlay_note, frame};
 use crate::{
-    accessibility::Node,
+    accessibility::{Node, Quoted, Role},
     engine::observe::Walked,
     os::{
         AttemptOutcome, NativeFacts, OpenKind, OpenWindow, OsCapabilities, RawTree, Refusal,
@@ -291,8 +291,9 @@ pub(crate) const PAGE_PENDING: &str = "The app has not published its page to acc
 /// A row as `[N] Role "label"`.
 pub(crate) fn focused_row(row: &Node<'_>) -> String {
     let label = row.title.or(row.description).or(row.automation_id);
-    let label = label.map(|l| format!(" \"{l}\"")).unwrap_or_default();
-    format!("[{}] {}{label}", row.index.unwrap_or_default(), row.role)
+    let label = label.map(|l| format!(" {}", Quoted(l))).unwrap_or_default();
+    let index = row.index.unwrap_or_default();
+    format!("[{index}] {}{label}", Role(row.role))
 }
 
 /// Pixels of a window on another Space can be old where its app draws them.

@@ -529,6 +529,12 @@ pub struct WindowObservation {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The accessibility description. It can repeat the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The row's help text or tooltip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<ElementFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +553,29 @@ pub struct ElementCustomAction {
 pub struct SnapshotImage {
     pub mime_type: String,
     pub data_base64: String,
+}
+
+/// One change of a `since` read.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+pub struct TreeChange {
+    /// `added`, `changed`, `removed`, or `reindexed` for a run of unchanged
+    /// rows whose indices moved together.
+    pub change: String,
+    /// The row's index: of this read for `added` and `changed`, of the
+    /// baseline for `removed` and for the first row of `reindexed`. Absent for
+    /// a display-only row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_index: Option<u64>,
+    /// `reindexed` only: the baseline index of the last row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_element_index: Option<u64>,
+    /// `reindexed` only: the index of the first row in this read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_element_index: Option<u64>,
+    /// The row as `tree_markdown` prints it, without indentation or its
+    /// leading `- `. Absent for `reindexed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -595,6 +624,11 @@ pub struct WindowStateOutput {
     /// Which representation this response carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_format: Option<String>,
+    /// How rows in `tree_markdown`, `tree_diff` and `tree_changes` hold app
+    /// text. 1: in double quotes, escaped as in a JSON string, one row to a
+    /// line. Absent from drivers that did not escape it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_escaping: Option<u32>,
     /// The `since` snapshot_id the caller asked to diff against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -606,6 +640,9 @@ pub struct WindowStateOutput {
     /// Added/changed/removed rows against `since`, one per line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_diff: Option<String>,
+    /// The same changes as structured rows. Empty for `no_change`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_changes: Option<Vec<TreeChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -749,6 +786,28 @@ mod tests {
             assert!(output.elements.is_some());
             output.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn a_since_read_carries_its_changes_as_rows() {
+        let reply = json!({
+            "pid":7,"window_id":9,"tree_format":"markdown","tree_escaping":1,
+            "since_status":"diff","tree_diff":"since s1: ...",
+            "tree_changes":[
+                {"change":"added","element_index":4,"row":"[4] button \"Save\""},
+                {"change":"changed","row":"label = \"Two\\nlines\""},
+                {"change":"reindexed","element_index":5,"last_element_index":6,"new_element_index":6}
+            ],
+            "observations":[{"role":"AXGroup","depth":1,"description":"Swipe left","help":"More"}]
+        });
+        let output: WindowStateOutput = serde_json::from_value(reply.clone()).unwrap();
+        output.validate().unwrap();
+        assert_eq!(output.tree_changes.as_ref().unwrap()[1].element_index, None);
+        assert_eq!(serde_json::to_value(&output).unwrap(), reply);
+        assert_eq!(
+            crate::validate_success_output("get_window_state", reply),
+            Ok(true)
+        );
     }
 
     #[test]

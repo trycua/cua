@@ -3,7 +3,7 @@
 
 //! Which window of a process a call means when it names only the pid.
 
-use cua_driver_core::window_target::WindowTargetCandidate;
+use cua_driver_core::window_target::{WindowOwnerLookup, WindowTargetCandidate};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
@@ -29,6 +29,44 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
         return Vec::new();
     };
     window_target_candidates_for_pid(crate::wayland::list_windows_dispatch(Some(pid)), pid)
+}
+
+pub(crate) fn window_owner_lookup(id: u64, expected: Option<u32>) -> WindowOwnerLookup {
+    if crate::wayland::is_wayland() {
+        wayland_window_owner_from_listing(id, expected, crate::wayland::list_windows_checked)
+    } else {
+        crate::x11::window_owner_lookup(id, expected)
+    }
+}
+
+pub(crate) fn wayland_window_owner_from_listing(
+    id: u64,
+    expected: Option<u32>,
+    mut list: impl FnMut(Option<u32>) -> anyhow::Result<Vec<crate::x11::WindowInfo>>,
+) -> WindowOwnerLookup {
+    use WindowOwnerLookup::*;
+    let cached = || expected.and_then(|_| crate::wayland::listed_window_owner(id));
+    if let Some(pid) = expected {
+        match cached() {
+            Some(Owned(p)) if p == pid => return Owned(pid),
+            Some(Unattributed) => return Unattributed,
+            _ => {}
+        }
+        // PID-filtered listings can include AT-SPI and X11 fallbacks that
+        // the unfiltered foreign-toplevel inventory omits.
+        match list(Some(pid)) {
+            Err(error) => return Unavailable(error.to_string()),
+            Ok(windows) if windows.iter().any(|w| w.xid == id) => return Owned(pid),
+            _ => {}
+        }
+    }
+    match list(None) {
+        Err(error) => Unavailable(error.to_string()),
+        Ok(windows) => match windows.into_iter().find(|w| w.xid == id) {
+            Some(w) => w.pid.filter(|&p| p != 0).map_or(Unattributed, Owned),
+            None => cached().unwrap_or(NotFound),
+        },
+    }
 }
 
 /// Topmost on-screen window of `pid` covering a desktop-frame point.
@@ -273,5 +311,63 @@ mod pid_window_target_tests {
             PidWindowTargetResolution::Ambiguous(windows)
                 if windows.iter().map(|window| window.window_id).collect::<Vec<_>>() == [7, 8]
         ));
+    }
+
+    #[test]
+    fn unfiltered_ownership_distinguishes_missing_and_pidless_windows() {
+        use WindowOwnerLookup::*;
+        let mut pidless = window(10, 42);
+        pidless.pid = None;
+        for (id, expected) in [
+            (7, Owned(42)),
+            (999, NotFound),
+            (10, Unattributed),
+            (11, Unattributed),
+        ] {
+            let found = wayland_window_owner_from_listing(id, None, |filter| {
+                assert_eq!(filter, None);
+                Ok(vec![window(7, 42), pidless.clone(), window(11, 0)])
+            });
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
+    fn a_pid_filtered_fallback_takes_precedence_over_the_foreign_listing() {
+        let id = 0xff00_1234_0001;
+        let found = wayland_window_owner_from_listing(id, Some(42), |filter| {
+            assert_eq!(filter, Some(42));
+            Ok(vec![window(id, 42)])
+        });
+        assert_eq!(found, WindowOwnerLookup::Owned(42));
+    }
+
+    #[test]
+    fn a_filtered_miss_checks_other_owners_and_propagates_listing_errors() {
+        use WindowOwnerLookup::*;
+        let id = 0xff00_1234_0002;
+        let mut filters = Vec::new();
+        let found = wayland_window_owner_from_listing(id, Some(42), |filter| {
+            filters.push(filter);
+            Ok(if filter.is_some() {
+                vec![]
+            } else {
+                vec![window(id, 7)]
+            })
+        });
+        assert_eq!(filters, [Some(42), None]);
+        assert_eq!(found, Owned(7));
+        for (expected, fail) in [(Some(42), Some(42)), (Some(42), None), (None, None)] {
+            let found = wayland_window_owner_from_listing(id, expected, |filter| {
+                if filter == fail {
+                    anyhow::bail!("compositor IPC failed");
+                }
+                assert!(filter.is_some());
+                Ok(vec![])
+            });
+            assert_eq!(found, Unavailable("compositor IPC failed".into()));
+        }
+        let missing = wayland_window_owner_from_listing(id, Some(42), |_| Ok(vec![]));
+        assert_eq!(missing, NotFound);
     }
 }

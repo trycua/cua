@@ -12,10 +12,17 @@
 pub(crate) mod visibility;
 
 use anyhow::Result;
+use cua_driver_core::{
+    os::{Refusal, RefusalCode},
+    window_target::WindowOwnerLookup,
+};
+use std::{ffi::OsString, sync::Mutex};
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _, QueryClientIdsReply};
 use x11rb::protocol::xproto::*;
+use x11rb::protocol::ErrorKind;
 use x11rb::rust_connection::RustConnection;
 
 #[derive(Debug, Clone)]
@@ -489,22 +496,15 @@ pub fn focused_window_among(candidates: &[u64]) -> Option<u64> {
 /// `WM_TRANSIENT_FOR` of a toplevel: the window it is a dialog of. `None`
 /// when unset or pointing at the root (group-transient utility windows).
 pub fn transient_for(xid: u64) -> Option<u64> {
-    let xid = u32::try_from(xid).ok()?;
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
-    let root = conn.setup().roots[screen_num].root;
-    transient_for_on(&conn, root, xid)
+    transient_for_on(&conn, conn.setup().roots[screen_num].root, xid)
 }
 
-fn transient_for_on(conn: &RustConnection, root: Window, xid: Window) -> Option<u64> {
+pub(crate) fn transient_for_on(conn: &RustConnection, root: Window, xid: u64) -> Option<u64> {
+    let xid = Window::try_from(xid).ok()?;
+    let transient = AtomEnum::WM_TRANSIENT_FOR;
     let reply = conn
-        .get_property(
-            false,
-            xid,
-            AtomEnum::WM_TRANSIENT_FOR,
-            AtomEnum::WINDOW,
-            0,
-            1,
-        )
+        .get_property(false, xid, transient, AtomEnum::WINDOW, 0, 1)
         .ok()?
         .reply()
         .ok()?;
@@ -521,33 +521,14 @@ pub(crate) fn observation_windows(
 ) -> Result<Vec<WindowInfo>> {
     let all = list_windows_on(conn, root, None)?;
     let mut windows: Vec<_> = all.iter().filter(|w| w.pid == Some(pid)).cloned().collect();
-    windows.extend(list_cross_pid_transient_windows_with(pid, all, |id| {
-        transient_for_on(conn, root, u32::try_from(id).ok()?)
+    windows.extend(cross_pid_transients(pid, all, |id| {
+        transient_for_on(conn, root, id)
     }));
     Ok(windows)
 }
 
-/// Windows NOT owned by `pid` whose `WM_TRANSIENT_FOR` chain (bounded to
-/// avoid cycles) resolves to one of `pid`'s own top-level windows.
-///
-/// A dialog or plugin window can legitimately run as a *different* process
-/// than the application it belongs to — e.g. GIMP's separate-process export
-/// option dialogs, or LibreOffice's "Document Recovery" dialog surfacing
-/// under a distinct `soffice.bin` instance. Exact-pid matching alone makes
-/// `get_window_state`'s `dialogs[]` invisible to such windows even though
-/// they are clearly the target application's own popup.
-///
-/// `WM_TRANSIENT_FOR` pointing (directly or transitively) at a window this
-/// pid actually owns is used as the sole correlation signal because it is an
-/// explicit, spoofing-resistant relationship the window manager enforces —
-/// unlike `WM_CLASS`/process-name similarity, which many unrelated
-/// applications built on the same toolkit share and which a hostile window
-/// could set to anything.
-pub fn list_cross_pid_transient_windows(pid: u32) -> Vec<WindowInfo> {
-    list_cross_pid_transient_windows_with(pid, list_windows(None), transient_for)
-}
-
-fn list_cross_pid_transient_windows_with(
+/// A dialog can run in another process, as GIMP's export dialogs do.
+fn cross_pid_transients(
     pid: u32,
     all_windows: Vec<WindowInfo>,
     transient_for: impl Fn(u64) -> Option<u64>,
@@ -563,27 +544,17 @@ fn list_cross_pid_transient_windows_with(
     all_windows
         .into_iter()
         .filter(|w| w.pid != Some(pid))
-        .filter(|w| transient_chain_reaches(w.xid, &own_xids, &transient_for))
+        .filter(|w| ancestors(w.xid, &transient_for).any(|id| own_xids.contains(&id)))
         .collect()
 }
 
-/// Walks `WM_TRANSIENT_FOR` from `start`, bounded to guard against a cycle a
-/// misbehaving client could create, until it lands on a member of `targets`.
-fn transient_chain_reaches(
-    start: u64,
-    targets: &std::collections::HashSet<u64>,
-    transient_for: &impl Fn(u64) -> Option<u64>,
-) -> bool {
-    let mut current = start;
-    for _ in 0..8 {
-        match transient_for(current) {
-            Some(owner) if targets.contains(&owner) => return true,
-            Some(owner) if owner == current => return false,
-            Some(owner) => current = owner,
-            None => return false,
-        }
-    }
-    false
+/// Follow at most eight links, stopping before any repeated window.
+fn ancestors<T: Copy + Eq>(mut id: T, parent: impl Fn(T) -> Option<T>) -> impl Iterator<Item = T> {
+    (0..8).scan([id; 8], move |seen, i| {
+        seen[i] = id;
+        id = parent(id)?;
+        (!seen[..=i].contains(&id)).then_some(id)
+    })
 }
 
 /// The window a pid-only keyboard action means in a multi-window app, in
@@ -652,6 +623,85 @@ pub fn window_info(xid: u64) -> Option<WindowInfo> {
         y: i32::from(trans.dst_y),
         width: u32::from(geom.width),
         height: u32::from(geom.height),
+    })
+}
+
+/// Only for read-only input probes. Capture must use its own server-grab connection.
+/// Cache the connection and its atoms and XRes capabilities, never a window's state.
+fn probe<T>(
+    xid: u64,
+    read: impl Fn(&OwnerResolver<RustConnection>, Window, Window) -> Result<T, ReplyError>,
+) -> Result<Option<T>> {
+    type Probe = (Option<OsString>, OwnerResolver<RustConnection>, Window);
+    static CACHE: Mutex<Option<Probe>> = Mutex::new(None);
+    let Ok(window) = Window::try_from(xid) else {
+        return Ok(None);
+    };
+    let display = std::env::var_os("DISPLAY");
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut retry = true;
+    loop {
+        if cache.as_ref().is_none_or(|(name, ..)| *name != display) {
+            let (conn, screen) = RustConnection::connect(None)?;
+            let root = conn.setup().roots[screen].root;
+            *cache = Some((display.clone(), OwnerResolver::new(conn), root));
+        }
+        let (_, owners, root) = cache.as_ref().expect("probe connected");
+        while owners.conn.poll_for_event().ok().flatten().is_some() {}
+        let reply = read(owners, *root, window);
+        if matches!(reply, Err(ReplyError::ConnectionError(_))) {
+            *cache = None;
+            if retry {
+                retry = false;
+                continue;
+            }
+        }
+        return window_reply(reply);
+    }
+}
+
+/// Only a bad window or drawable proves that the window is missing.
+pub(crate) fn window_reply<T>(reply: Result<T, ReplyError>) -> Result<Option<T>> {
+    match reply {
+        Err(ReplyError::X11Error(e))
+            if matches!(e.error_kind, ErrorKind::Window | ErrorKind::Drawable) =>
+        {
+            Ok(None)
+        }
+        other => Ok(Some(other?)),
+    }
+}
+
+pub(crate) fn window_owner_lookup(xid: u64, expected: Option<u32>) -> WindowOwnerLookup {
+    match probe(xid, |owners, root, w| {
+        owners.target_owner(root, w, expected)
+    }) {
+        Ok(Some(Some(pid))) => WindowOwnerLookup::Owned(pid),
+        Ok(Some(None)) => WindowOwnerLookup::Unattributed,
+        Ok(None) => WindowOwnerLookup::NotFound,
+        Err(e) => WindowOwnerLookup::Unavailable(e.to_string()),
+    }
+}
+
+pub(crate) type Frame = ((f64, f64), (u32, u32));
+
+pub(crate) fn x11_frame(xid: u64) -> Result<Frame> {
+    probe(xid, |owners, root, w| {
+        let size = owners.conn.get_geometry(w)?;
+        let at = owners.conn.translate_coordinates(w, root, 0, 0)?.reply()?;
+        let size = size.reply()?;
+        Ok((
+            (at.dst_x.into(), at.dst_y.into()),
+            (size.width.into(), size.height.into()),
+        ))
+    })?
+    .ok_or_else(|| {
+        Refusal::new(
+            RefusalCode::WindowNotFound,
+            format!("window_id {xid} no longer exists"),
+        )
+        .target(None, xid)
+        .into()
     })
 }
 
@@ -749,9 +799,7 @@ pub fn window_pid(xid: u64) -> Option<u32> {
 
 /// [`window_pid`] on an open connection.
 pub(crate) fn get_window_pid(conn: &RustConnection, window: Window) -> Option<u32> {
-    let owners = OwnerResolver::new(conn);
-    let owner = owners.answer(owners.ask(window)?)?;
-    owner.pid.filter(|_| owner.published)
+    OwnerResolver::new(conn).published_pid(window)
 }
 
 /// Why an X11 toplevel can be listed with no owner pid.
@@ -763,8 +811,8 @@ outside this PID namespace) and the client publishes no _NET_WM_PID of this host
 /// connection that created the window, else its `_NET_WM_PID`, subject to the
 /// fail-closed rules in [`crate::x11_client_pid`]. The XRes probe runs at most
 /// once per connection.
-struct OwnerResolver<'c> {
-    conn: &'c RustConnection,
+pub(crate) struct OwnerResolver<C> {
+    conn: C,
     net_wm_pid: std::cell::OnceCell<Option<Atom>>,
     local: LocalClients,
 }
@@ -780,6 +828,7 @@ struct Owner {
     pid: Option<u32>,
     /// The window carries a `_NET_WM_PID`, whatever it says.
     published: bool,
+    popup: bool,
 }
 
 /// XRes reports the local client that created even an unmapped window
@@ -802,11 +851,11 @@ struct Creator {
     pid: Option<u32>,
     /// `WM_CLIENT_MACHINE` does not name another host.
     local: bool,
-    map_state: MapState,
+    attributes: GetWindowAttributesReply,
 }
 
-impl<'c> OwnerResolver<'c> {
-    fn new(conn: &'c RustConnection) -> Self {
+impl<C: std::borrow::Borrow<RustConnection>> OwnerResolver<C> {
+    pub(crate) fn new(conn: C) -> Self {
         Self {
             conn,
             net_wm_pid: std::cell::OnceCell::new(),
@@ -818,19 +867,64 @@ impl<'c> OwnerResolver<'c> {
         self.answer(self.ask(window)?)?.pid
     }
 
+    fn published_pid(&self, window: Window) -> Option<u32> {
+        let owner = self.answer(self.ask(window)?)?;
+        owner.pid.filter(|_| owner.published)
+    }
+
+    /// The action and observation rule. Capture and restrictions always use the direct owner.
+    pub(crate) fn target_owner(
+        &self,
+        root: Window,
+        w: Window,
+        expected: Option<u32>,
+    ) -> Result<Option<u32>, ReplyError> {
+        let conn = self.conn.borrow();
+        let Some(owner) = self.ask(w).and_then(|r| self.answer(r)) else {
+            conn.get_window_attributes(w)?.reply()?;
+            return Ok(None);
+        };
+        if owner.pid.is_some() && (expected.is_none() || owner.pid == expected) {
+            return Ok(owner.pid);
+        }
+        if let Some(pid) = expected.filter(|_| owner.popup) {
+            let geometry = conn.get_geometry(w)?;
+            let tree = conn.query_tree(w)?;
+            let g = geometry.reply()?;
+            if g.width > 1 && g.height > 1 {
+                let tree = tree.reply()?;
+                // A menu without a published owner may name one on a child.
+                let children = tree.children;
+                let child = || children.into_iter().find_map(|id| self.published_pid(id));
+                let parent = |id| conn.query_tree(id).ok()?.reply().ok().map(|t| t.parent);
+                let mut parents = std::iter::once(tree.parent)
+                    .chain(ancestors(tree.parent, parent))
+                    .take_while(|&id| id != 0 && id != root);
+                if ((!owner.published || owner.pid.is_none()) && child() == Some(pid))
+                    || parents.any(|id| self.owner_pid(id) == Some(pid))
+                {
+                    return Ok(Some(pid));
+                }
+            }
+        }
+        let transient = ancestors(u64::from(w), |id| transient_for_on(conn, root, id))
+            .filter_map(|id| self.owner_pid(Window::try_from(id).ok()?))
+            .find(|&pid| expected.is_none_or(|p| pid == p));
+        Ok(transient.or(owner.pid))
+    }
+
     /// Queue the reads of one window, so that an inventory can ask about all
     /// of its windows before it waits for the first answer.
-    fn ask(&self, window: Window) -> Option<OwnerReads<'c>> {
+    fn ask(&self, window: Window) -> Option<OwnerReads<'_>> {
+        let conn = self.conn.borrow();
         let atom = (*self
             .net_wm_pid
-            .get_or_init(|| get_atom(self.conn, "_NET_WM_PID").ok()))?;
-        let published = self
-            .conn
-            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1);
+            .get_or_init(|| get_atom(conn, "_NET_WM_PID").ok()))?;
+        let published = conn.get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1);
         Some(OwnerReads {
             window,
             published: published.ok()?,
-            client: self.local.ask(self.conn, window)?,
+            client: self.local.ask(conn, window)?,
         })
     }
 
@@ -839,7 +933,9 @@ impl<'c> OwnerResolver<'c> {
         use crate::x11_client_pid::{attribute_owner, namespace_pids};
         let published = reads.published.reply().ok()?;
         let published = published.value32().and_then(|mut pids| pids.next());
-        let client = self.local.answer(self.conn, reads.window, reads.client)?;
+        let client = self
+            .local
+            .answer(self.conn.borrow(), reads.window, reads.client)?;
         let known = published.filter(|pid| *pid != 0);
         let pid = attribute_owner(client.pid, known, client.local, |peer| {
             std::fs::read_to_string(format!("/proc/{peer}/status"))
@@ -849,6 +945,8 @@ impl<'c> OwnerResolver<'c> {
         Some(Owner {
             pid,
             published: published.is_some(),
+            popup: client.attributes.override_redirect
+                && client.attributes.map_state == MapState::VIEWABLE,
         })
     }
 }
@@ -857,7 +955,10 @@ impl LocalClients {
     /// The local process that created `window`, as the server alone proves it.
     pub(crate) fn owner(&self, conn: &RustConnection, window: Window) -> Option<(u32, MapState)> {
         let client = self.answer(conn, window, self.ask(conn, window)?)?;
-        Some((client.pid.filter(|_| client.local)?, client.map_state))
+        Some((
+            client.pid.filter(|_| client.local)?,
+            client.attributes.map_state,
+        ))
     }
 
     fn ask<'c>(&self, conn: &'c RustConnection, window: Window) -> Option<ClientReads<'c>> {
@@ -933,7 +1034,7 @@ impl LocalClients {
         Some(Creator {
             pid,
             local: client_machine_is_local(machine.as_deref(), hostname.as_deref()),
-            map_state: reads.attributes.reply().ok()?.map_state,
+            attributes: reads.attributes.reply().ok()?,
         })
     }
 }
@@ -1113,6 +1214,192 @@ mod tests {
             let listed = list_windows_on(&self.conn, self.root, Some(pid)).unwrap();
             listed.iter().map(|window| window.xid as Window).collect()
         }
+    }
+
+    #[test]
+    fn targeting_a_dialog_accepts_its_chain_without_changing_its_direct_owner() -> Result<()> {
+        use x11rb::wrapper::ConnectionExt as _;
+        use WindowOwnerLookup::{NotFound, Owned, Unattributed};
+
+        let server = Server::start(crate::test_env::Xvfb::TRUSTS_NET_WM_PID);
+        let _display = crate::test_env::x11_display(&server._xvfb.display);
+        let conn = &server.conn;
+        let pid = std::process::id();
+        let parent = server.window(Some(pid), None);
+        let helper = server.window(Some(42), None);
+        let dialog = server.window(Some(43), None);
+        let silent = server.window(None, None);
+        let link = |w, owner| -> Result<()> {
+            conn.change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[owner],
+            )?
+            .check()?;
+            Ok(())
+        };
+        link(helper, parent)?;
+        link(dialog, helper)?;
+        let id = u64::from(dialog);
+        assert_eq!(window_owner_lookup(id, Some(pid)), Owned(pid));
+        assert_eq!(window_owner_lookup(id, Some(42)), Owned(42));
+        assert_eq!(window_owner_lookup(id, Some(44)), Owned(43));
+        assert_eq!(window_owner_lookup(id, None), Owned(43));
+        assert_eq!(visibility::owner(id), Some(43));
+        assert!(
+            crate::os::observe::verify(cua_driver_core::os::WindowTarget::new(pid, id)).is_ok()
+        );
+
+        assert_eq!(window_owner_lookup(silent.into(), Some(pid)), Unattributed);
+        assert_eq!(window_owner_lookup(silent.into(), None), Unattributed);
+        link(silent, dialog)?;
+        assert_eq!(window_owner_lookup(silent.into(), None), Owned(43));
+        link(helper, dialog)?;
+        assert_eq!(window_owner_lookup(id, Some(pid)), Owned(43));
+
+        assert_eq!(x11_frame(id)?, ((0.0, 0.0), (64, 64)));
+        conn.configure_window(dialog, &ConfigureWindowAux::new().x(12).y(21).width(91))?
+            .check()?;
+        assert_eq!(x11_frame(id)?, ((12.0, 21.0), (91, 64)));
+        conn.destroy_window(dialog)?.check()?;
+        for missing in [id, id + (1 << 32)] {
+            assert_eq!(window_owner_lookup(missing, Some(pid)), NotFound);
+            assert_eq!(
+                x11_frame(missing)
+                    .unwrap_err()
+                    .downcast::<Refusal>()?
+                    .code(),
+                "window_not_found"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_override_redirect_popup_can_name_a_child_or_parent_owner() -> Result<()> {
+        let server = Server::start(crate::test_env::Xvfb::TRUSTS_NET_WM_PID);
+        let _display = crate::test_env::x11_display(&server._xvfb.display);
+        let popup = server.window(None, None);
+        let child = server.window(Some(7), None);
+        let parent = server.window(Some(8), None);
+        let conn = &server.conn;
+        conn.reparent_window(child, popup, 0, 0)?.check()?;
+        conn.reparent_window(popup, parent, 0, 0)?.check()?;
+        let lookup = |pid| window_owner_lookup(popup.into(), Some(pid));
+        assert_eq!(lookup(7), WindowOwnerLookup::Unattributed);
+        assert_eq!(lookup(8), WindowOwnerLookup::Unattributed);
+        conn.change_window_attributes(
+            popup,
+            &ChangeWindowAttributesAux::new().override_redirect(1),
+        )?
+        .check()?;
+        assert_eq!(lookup(7), WindowOwnerLookup::Owned(7));
+        assert_eq!(lookup(8), WindowOwnerLookup::Owned(8));
+        conn.unmap_window(popup)?.check()?;
+        assert_eq!(lookup(7), WindowOwnerLookup::Unattributed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_drag_must_start_inside_but_can_cross_the_window_edges() -> Result<()> {
+        use crate::os::element::checked_x11_screen_points;
+        let server = Server::start(&[]);
+        let _display = crate::test_env::x11_display(&server._xvfb.display);
+        let window = server.window(None, None);
+        server
+            .conn
+            .configure_window(window, &ConfigureWindowAux::new().x(20).y(40))?
+            .check()?;
+        let id = u64::from(window);
+        let mut path = [(3.5, 4.), (-10., 75.), (100., -5.)];
+        checked_x11_screen_points(id, &mut path).await.unwrap();
+        assert_eq!(path, [(23.5, 44.), (10., 115.), (120., 35.)]);
+        for start in [(-0.1, 3.), (10., 64.), (64., 0.)] {
+            let error = checked_x11_screen_points(id, &mut [start, (1., 1.)])
+                .await
+                .unwrap_err();
+            assert!(error.is(RefusalCode::InvalidArguments));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_probe_follows_display_changes() {
+        use crate::test_env::{x11_display, Xvfb};
+        let a = Server::start(Xvfb::TRUSTS_NET_WM_PID);
+        let b = Server::start(Xvfb::TRUSTS_NET_WM_PID);
+        let id = a.window(Some(10), None);
+        assert_eq!(id, b.window(Some(11), None));
+        for (server, pid) in [(&a, 10), (&b, 11), (&a, 10)] {
+            let _display = x11_display(&server._xvfb.display);
+            assert_eq!(
+                window_owner_lookup(id.into(), None),
+                WindowOwnerLookup::Owned(pid)
+            );
+        }
+        let _display = crate::test_env::unreachable_x11_display();
+        assert!(matches!(
+            window_owner_lookup(id.into(), None),
+            WindowOwnerLookup::Unavailable(_)
+        ));
+        assert!(!x11_frame(id.into()).unwrap_err().is::<Refusal>());
+        let target = cua_driver_core::os::WindowTarget::new(std::process::id(), id.into());
+        let error = crate::os::observe::verify(target)
+            .err()
+            .expect("unavailable display");
+        assert!(error.is(RefusalCode::FacilityUnavailable));
+    }
+
+    #[test]
+    fn a_probe_retries_only_connection_errors_and_only_once() {
+        use std::cell::Cell;
+        use x11rb::errors::ConnectionError;
+        let server = Server::start(&[]);
+        let _display = crate::test_env::x11_display(&server._xvfb.display);
+        let attempts = Cell::new(0);
+        let fail = |error: fn() -> ReplyError| {
+            attempts.set(0);
+            probe::<()>(42, |_, _, _| {
+                attempts.set(attempts.get() + 1);
+                Err(error())
+            })
+        };
+        fn x11_error(error_kind: ErrorKind, error_code: u8) -> ReplyError {
+            ReplyError::X11Error(x11rb::x11_utils::X11Error {
+                error_kind,
+                error_code,
+                sequence: 1,
+                bad_value: 42,
+                minor_opcode: 0,
+                major_opcode: 14,
+                extension_name: None,
+                request_name: Some("GetGeometry"),
+            })
+        }
+        assert_eq!(fail(|| x11_error(ErrorKind::Window, 3)).unwrap(), None);
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(fail(|| x11_error(ErrorKind::Drawable, 9)).unwrap(), None);
+        assert_eq!(attempts.get(), 1);
+        assert!(fail(|| x11_error(ErrorKind::Match, 8))
+            .unwrap_err()
+            .is::<ReplyError>());
+        assert_eq!(attempts.get(), 1);
+        assert!(fail(|| ConnectionError::UnknownError.into())
+            .unwrap_err()
+            .is::<ReplyError>());
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(
+            window_owner_lookup(server.root.into(), None),
+            WindowOwnerLookup::Unattributed
+        );
+    }
+
+    #[test]
+    fn ancestry_stops_before_revisiting_a_window_or_following_a_ninth_link() {
+        assert_eq!(ancestors(1, |x| Some(3 - x)).collect::<Vec<_>>(), [2]);
+        assert_eq!(ancestors(0, |x| Some(x + 1)).last(), Some(8));
     }
 
     const ANOTHER_HOST: Option<&str> = Some("not-this-host.invalid");
@@ -1303,7 +1590,7 @@ mod tests {
             win(10, Some(7), "GIMP"),
             win(90, Some(999), "Export Image as JPEG"),
         ];
-        let cross = list_cross_pid_transient_windows_with(7, windows, |xid| match xid {
+        let cross = cross_pid_transients(7, windows, |xid| match xid {
             90 => Some(10),
             _ => None,
         });
@@ -1321,7 +1608,7 @@ mod tests {
             win(90, Some(999), "Recovery helper"),
             win(91, Some(999), "Document Recovery"),
         ];
-        let cross = list_cross_pid_transient_windows_with(7, windows, |xid| match xid {
+        let cross = cross_pid_transients(7, windows, |xid| match xid {
             90 => Some(10),
             91 => Some(90),
             _ => None,
@@ -1336,14 +1623,14 @@ mod tests {
         // No transient_for relationship at all to the target's windows: this
         // must never be surfaced, no matter how similar its title/class.
         let windows = vec![win(10, Some(7), "GIMP"), win(50, Some(555), "Firefox")];
-        let cross = list_cross_pid_transient_windows_with(7, windows, |_| None);
+        let cross = cross_pid_transients(7, windows, |_| None);
         assert!(cross.is_empty());
     }
 
     #[test]
     fn a_transient_cycle_fails_closed_instead_of_looping_forever() {
         let windows = vec![win(10, Some(7), "target"), win(90, Some(999), "cyclic")];
-        let cross = list_cross_pid_transient_windows_with(7, windows, |xid| match xid {
+        let cross = cross_pid_transients(7, windows, |xid| match xid {
             90 => Some(91),
             91 => Some(90),
             _ => None,
@@ -1354,8 +1641,7 @@ mod tests {
     #[test]
     fn no_own_windows_for_the_pid_yields_nothing_to_correlate_against() {
         let windows = vec![win(90, Some(999), "orphan dialog")];
-        let cross =
-            list_cross_pid_transient_windows_with(7, windows, |xid| (xid == 90).then_some(10));
+        let cross = cross_pid_transients(7, windows, |xid| (xid == 90).then_some(10));
         assert!(cross.is_empty());
     }
 }

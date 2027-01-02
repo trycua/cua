@@ -2092,7 +2092,12 @@ impl PopupWindow {
 /// The caller's window-local point does not lie inside the window: a
 /// coordinate-frame mistake (screen pixels passed as window pixels, or the
 /// wrong window_id), refused before any input is sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "window-local point ({window_x}, {window_y}) of window {target_window} resolves to screen \
+     ({screen_x}, {screen_y}), outside the window's bounds (x={}, y={}, {}x{}); no input was sent",
+    .bounds.0, .bounds.1, .bounds.2, .bounds.3
+)]
 pub struct PointOutsideWindow {
     pub target_window: u64,
     pub screen_x: i32,
@@ -2103,22 +2108,37 @@ pub struct PointOutsideWindow {
     pub bounds: (i32, i32, u32, u32),
 }
 
-impl std::fmt::Display for PointOutsideWindow {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (bx, by, bw, bh) = self.bounds;
-        write!(
-            f,
-            "window-local point ({}, {}) of window {} resolves to screen ({}, {}), outside \
-             the window's bounds (x={bx}, y={by}, {bw}x{bh}); no input was sent",
-            self.window_x, self.window_y, self.target_window, self.screen_x, self.screen_y
-        )
-    }
+pub(crate) fn bounds_contain((bx, by, w, h): (i32, i32, u32, u32), x: i32, y: i32) -> bool {
+    (0..i64::from(w)).contains(&(i64::from(x) - i64::from(bx)))
+        && (0..i64::from(h)).contains(&(i64::from(y) - i64::from(by)))
 }
-impl std::error::Error for PointOutsideWindow {}
 
-fn bounds_contain(bounds: (i32, i32, u32, u32), x: i32, y: i32) -> bool {
-    let (bx, by, bw, bh) = bounds;
-    x >= bx && y >= by && x < bx.saturating_add(bw as i32) && y < by.saturating_add(bh as i32)
+/// Check the requested pixel before adding the origin, which may be negative.
+pub(crate) fn check_window_local_bounds(
+    target_window: u64,
+    bounds: (i32, i32, u32, u32),
+    x: impl Into<f64>,
+    y: impl Into<f64>,
+) -> Result<(i32, i32)> {
+    let (x, y) = (x.into(), y.into());
+    let (window_x, window_y) = (x.round() as i32, y.round() as i32);
+    let screen_x = bounds.0.saturating_add(window_x);
+    let screen_y = bounds.1.saturating_add(window_y);
+    let pixel = 0.0..=f64::from(i32::MAX);
+    if pixel.contains(&x)
+        && pixel.contains(&y)
+        && bounds_contain((0, 0, bounds.2, bounds.3), window_x, window_y)
+    {
+        return Ok((screen_x, screen_y));
+    }
+    bail!(PointOutsideWindow {
+        target_window,
+        screen_x,
+        screen_y,
+        window_x,
+        window_y,
+        bounds
+    })
 }
 
 /// Order pending virtual-pointer operations before sampling the same
@@ -2512,17 +2532,12 @@ fn check_point(
         g.width.into(),
         g.height.into(),
     );
-    if !bounds_contain(bounds, x, y) {
-        return Err(PointOutsideWindow {
-            target_window: window,
-            screen_x: x,
-            screen_y: y,
-            window_x: x.saturating_sub(bounds.0),
-            window_y: y.saturating_sub(bounds.1),
-            bounds,
-        }
-        .into());
-    }
+    check_window_local_bounds(
+        window,
+        bounds,
+        x.saturating_sub(bounds.0),
+        y.saturating_sub(bounds.1),
+    )?;
     let under = root_child_at(probe, x, y)?;
     if under == x11rb::NONE {
         bail!("no window under ({x}, {y}) on this screen");
@@ -4557,6 +4572,39 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn local_bounds_check_the_rounded_pixel_without_narrowing_the_size() {
+        let bounds = (-100, 200, 800, 600);
+        assert_eq!(
+            check_window_local_bounds(7, bounds, 0, 0).unwrap(),
+            (-100, 200)
+        );
+        assert_eq!(
+            check_window_local_bounds(7, bounds, 799, 599).unwrap(),
+            (699, 799)
+        );
+        for (x, y) in [
+            (-1.0, 10.0),
+            (10.0, -0.1),
+            (800.0, 10.0),
+            (10.0, 600.0),
+            (799.5, 10.0),
+            (f64::NAN, 0.0),
+        ] {
+            let err = check_window_local_bounds(7, bounds, x, y).unwrap_err();
+            let rejected = err.downcast_ref::<PointOutsideWindow>().unwrap();
+            assert_eq!(rejected.target_window, 7);
+            assert_eq!(rejected.bounds, bounds);
+        }
+        let huge = (0, 0, u32::MAX, u32::MAX);
+        assert_eq!(
+            check_window_local_bounds(7, huge, i32::MAX, 60).unwrap(),
+            (i32::MAX, 60)
+        );
+        assert!(bounds_contain((i32::MIN, 0, u32::MAX, 1), i32::MAX - 1, 0));
+        assert!(!bounds_contain((i32::MIN, 0, u32::MAX, 1), i32::MAX, 0));
+    }
 
     #[test]
     fn an_x11_send_past_its_action_is_refused_before_it_is_queued() {

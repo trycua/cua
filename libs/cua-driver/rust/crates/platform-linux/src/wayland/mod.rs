@@ -41,7 +41,7 @@ mod kwin_gate;
 pub mod kwin_helper;
 #[cfg(feature = "portal-input")]
 mod kwin_keystate;
-mod layout;
+pub(crate) mod layout;
 // RemoteDesktop/libei input is portable and ships in release binaries.
 #[cfg(feature = "portal-input")]
 pub mod libei;
@@ -89,7 +89,7 @@ pub use cua_compositor::{
     inject_press_key, inject_scroll, inject_type_text, is_inject_mode, InjectDrag,
 };
 pub use gate::AimedPoint;
-pub(crate) use identity::without_popups;
+pub(crate) use identity::{listed_window_owner, without_popups};
 pub use identity::{
     observed_window_origin, remember_observed_window_origins, window_was_listed_for_pid,
 };
@@ -108,8 +108,8 @@ pub(crate) use windows::{
     focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
 };
 pub use windows::{
-    list_windows_checked, list_windows_dispatch, window_geometry, window_local_to_output,
-    wm_class_dispatch,
+    list_windows_checked, list_windows_dispatch, window_geometry, window_geometry_checked,
+    window_local_to_output, wm_class_dispatch,
 };
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.

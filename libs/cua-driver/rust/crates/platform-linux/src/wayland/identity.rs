@@ -11,6 +11,7 @@ use crate::proc_fs::process_instance_id;
 use crate::routes::Backend;
 use crate::wlr_foreign_toplevel::{classify_pid_ownership, PidOwnership};
 use crate::x11::WindowInfo;
+use cua_driver_core::window_target::WindowOwnerLookup;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -217,7 +218,6 @@ pub(super) fn remember_listed_windows(list: &[WindowInfo], full_since: Option<In
             windows()
                 .records
                 .values()
-                .filter(|r| r.name.is_none())
                 .filter_map(|r| r.owner.map(|(pid, _)| (pid, None))),
         );
     }
@@ -226,10 +226,16 @@ pub(super) fn remember_listed_windows(list: &[WindowInfo], full_since: Option<In
     }
     let mut ids = windows();
     for w in list {
-        ids.list(
-            w.xid,
-            w.pid.and_then(|pid| live[&pid].map(|start| (pid, start))),
-        );
+        // An unfiltered foreign-toplevel list can omit the PID that a
+        // process-specific AT-SPI lookup established for the same window.
+        let owner = match w.pid.filter(|&pid| pid != 0) {
+            Some(pid) => live[&pid].map(|start| (pid, start)),
+            None if full_since.is_some() => ids
+                .owner(w.xid)
+                .filter(|(pid, start)| live.get(pid) == Some(&Some(*start))),
+            None => None,
+        };
+        ids.list(w.xid, owner);
     }
     if let Some(since) = full_since {
         ids.retire_numeric(since, &live);
@@ -239,6 +245,15 @@ pub(super) fn remember_listed_windows(list: &[WindowInfo], full_since: Option<In
 pub(super) fn listed_pid_ownership(pid: u32, id: u64) -> PidOwnership {
     let owner = windows().owner(id);
     classify_pid_ownership(pid, owner, process_instance_id)
+}
+
+/// A PID-less record is usable immediately. A recorded PID must still
+/// identify the process seen when the window was listed.
+pub(crate) fn listed_window_owner(id: u64) -> Option<WindowOwnerLookup> {
+    let Some((pid, _)) = windows().records.get(&id)?.owner else {
+        return Some(WindowOwnerLookup::Unattributed);
+    };
+    window_was_listed_for_pid(pid, id).then_some(WindowOwnerLookup::Owned(pid))
 }
 
 pub fn window_was_listed_for_pid(pid: u32, id: u64) -> bool {
@@ -291,8 +306,8 @@ impl ToplevelIdentity {
 }
 
 pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {
-    windows()
-        .label(id)
+    let label = windows().label(id);
+    label
         .or_else(|| {
             window_tree::by_id(id).map(|window| ToplevelIdentity {
                 title: window.title,
@@ -411,6 +426,83 @@ mod tests {
         ids.list(popup.xid, Some((pid, 1)));
         ids.remember_origins(&[parent, popup]);
         assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
+    }
+
+    #[test]
+    fn action_ownership_reuses_live_and_unattributed_records_without_listing() {
+        use crate::window_target::wayland_window_owner_from_listing as lookup;
+        use WindowOwnerLookup::{Owned, Unattributed};
+
+        let pid = std::process::id();
+        let id = 0x000f_2929_0001;
+        remember_listed_windows(
+            &[
+                window(id, Some(pid), "known"),
+                window(id + 1, None, "unknown"),
+            ],
+            None,
+        );
+        let no_listing = |_| panic!("a recorded window should not need compositor IPC");
+        assert_eq!(lookup(id, Some(pid), no_listing), Owned(pid));
+        assert_eq!(lookup(id + 1, Some(pid), no_listing), Unattributed);
+
+        // Without an expected PID only the current inventory may infer an owner.
+        assert_eq!(
+            lookup(id, None, |filter| {
+                assert_eq!(filter, None);
+                Ok(vec![window(id, Some(9), "replacement")])
+            }),
+            Owned(9)
+        );
+    }
+
+    #[test]
+    fn a_full_inventory_can_hide_a_filtered_window_or_omit_its_pid() {
+        use crate::window_target::wayland_window_owner_from_listing as lookup;
+        use WindowOwnerLookup::{NotFound, Owned, Unattributed};
+
+        // A complete inventory retires other numeric records in the process.
+        if std::env::var_os("CUA_TEST_CHILD").is_none() {
+            let name = "wayland::identity::tests::a_full_inventory_can_hide_a_filtered_window_or_omit_its_pid";
+            let dir = tempfile::tempdir().unwrap();
+            crate::test_env::assert_passes(&mut crate::test_env::child(name, dir.path()));
+            return;
+        }
+        let pid = std::process::id();
+        let id = 0x000f_2929_0003;
+        let found = lookup(id, Some(pid), |filter| {
+            assert_eq!(filter, Some(pid));
+            let windows = vec![window(id, Some(pid), "fallback")];
+            remember_listed_windows(&windows, None);
+            Ok(windows)
+        });
+        assert_eq!(found, Owned(pid));
+        for listing in [vec![], vec![window(id, None, "fallback")]] {
+            remember_listed_windows(&listing, Some(Instant::now()));
+            assert_eq!(
+                lookup(id, Some(pid), |_| panic!("second action re-listed")),
+                Owned(pid)
+            );
+        }
+        let mut filters = vec![];
+        let found = lookup(id, Some(pid + 1), |filter| {
+            filters.push(filter);
+            remember_listed_windows(&[], filter.is_none().then(Instant::now));
+            Ok(vec![])
+        });
+        assert_eq!(filters, [Some(pid + 1), None]);
+        assert_eq!(found, Owned(pid));
+
+        // Stale instance IDs cannot prove ownership or bypass a fresh listing.
+        windows().list(id, Some((pid, u64::MAX)));
+        assert_eq!(lookup(id, Some(pid), |_| Ok(vec![])), NotFound);
+        remember_listed_windows(&[window(id, None, "new")], Some(Instant::now()));
+        assert_eq!(
+            lookup(id, Some(pid), |_| panic!("PID-less window re-listed")),
+            Unattributed
+        );
+        remember_listed_windows(&[], Some(Instant::now()));
+        assert_eq!(lookup(id, Some(pid), |_| Ok(vec![])), NotFound);
     }
 
     #[test]

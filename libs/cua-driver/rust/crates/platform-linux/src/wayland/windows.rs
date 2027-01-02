@@ -33,45 +33,50 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
     match aimed {
         Outcome::Done(point) => Ok(point),
         Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => Ok(window_geometry(window_id)
-            .map_or((x, y), |(window_x, window_y, _, _)| {
-                (window_x.saturating_add(x), window_y.saturating_add(y))
-            })
-            .into()),
+        Outcome::NotApplicable => match window_geometry_checked(window_id)? {
+            Some(bounds) => {
+                crate::input::check_window_local_bounds(window_id, bounds, x, y).map(Into::into)
+            }
+            None => Ok((x, y).into()),
+        },
     }
+}
+
+pub fn window_geometry(window_id: u64) -> Option<Bounds> {
+    window_geometry_checked(window_id).ok().flatten()
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.
-pub fn window_geometry(window_id: u64) -> Option<Bounds> {
-    if let Some(Outcome::Done(bounds)) = owner().map(|owner| owner.window_bounds(window_id)) {
-        return bounds;
+pub fn window_geometry_checked(window_id: u64) -> anyhow::Result<Option<Bounds>> {
+    let placed = |b: &Bounds| b.2 > 0 && b.3 > 0;
+    match owner().map(|owner| owner.window_bounds(window_id)) {
+        Some(Outcome::Done(bounds)) => return Ok(bounds.filter(placed)),
+        Some(Outcome::Refused(error)) => return Err(error),
+        _ => {}
     }
     if let Some(window) = window_tree::by_id(window_id) {
-        return Some(window.bounds());
+        return Ok(Some(window.bounds()).filter(placed));
     }
 
     let identity = identity_for(window_id);
     if let Some(identity) = identity.as_ref() {
         let windows = sway_ipc::list_windows().unwrap_or_default();
-        let window = identity.find(windows.iter(), |w| (&w.title, &w.app_id), true);
-        if let Some(window) = window {
-            return Some(window.bounds());
+        if let Some(window) = identity.find(windows.iter(), |w| (&w.title, &w.app_id), true) {
+            return Ok(Some(window.bounds()).filter(placed));
         }
     }
 
-    let mut windows = list_windows_dispatch(None);
-    windows.retain(|window| window.width > 0 && window.height > 0);
-    let listed = windows.iter().find(|window| window.xid == window_id);
-    let window = listed.or_else(|| {
+    let windows = list_windows_checked(None)?;
+    let window = windows.iter().find(|w| w.xid == window_id).or_else(|| {
         identity.as_ref()?.find(
             windows.iter(),
-            |window| (undecorated_native_title(window), &window.app_name),
+            |w| (undecorated_native_title(w), &w.app_name),
             true,
         )
-    })?;
-    Some((window.x, window.y, window.width, window.height))
+    });
+    Ok(window.map(|w| (w.x, w.y, w.width, w.height)).filter(placed))
 }
 
 /// The window of `pid` a recording hook means by `window_id`. Compositor ids

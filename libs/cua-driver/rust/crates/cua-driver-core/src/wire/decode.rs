@@ -18,7 +18,10 @@ use crate::{
     os::*,
     protocol::ToolResult,
     security_prompt::PromptInput,
-    tool_args::{desktop_state_input, parse_typed_input, parse_typed_projection, ArgsExt},
+    tool_args::{
+        desktop_state_input, parse_optional_window_id, parse_typed_input, parse_typed_projection,
+        ArgsExt,
+    },
     tool_schema,
     walk_defaults::{self, WalkLimits},
     window_state_view::{self, ViewKey, ViewOptions},
@@ -234,7 +237,6 @@ fn menu_path(message: impl Into<String>) -> ToolResult {
 
 impl ActivateWindow {
     pub(crate) fn parse(args: &Value, os: &OsCapabilities) -> Result<Self, ToolResult> {
-        use crate::tool_args::ArgsExt;
         let pid = match args.get("pid").and_then(Value::as_i64) {
             Some(pid)
                 if (1..=i64::from(u32::MAX)).contains(&pid) && os.addresses(pid as u32, 0) =>
@@ -248,9 +250,9 @@ impl ActivateWindow {
             None if os.windows_without_pid && args.get("pid").is_none() => 0,
             None => return Err(ToolResult::error("Missing required integer field: pid")),
         };
-        let window_id = args.opt_u64("window_id");
+        let window_id = parse_optional_window_id(args, Some("bring_to_front"))?;
         if let Some(value) = args.get("window_id") {
-            if window_id.is_none_or(|id| id == 0 || !os.addresses(0, id)) {
+            if window_id.is_none_or(|id| !os.addresses(0, id)) {
                 let detail = format!("window_id {value} is out of range");
                 return Err(Refusal::new(RefusalCode::InvalidArguments, detail).into());
             }
@@ -398,14 +400,15 @@ impl WindowRead {
         let display_only = window_state_view::display_only(args)?;
         let observation_only = display_only;
         let pid = args.require_u32("pid")?;
-        let window_id = match args.opt_u64("window_id") {
+        let window_id = match parse_optional_window_id(args, Some("get_window_state"))? {
             None if !os.finds_window => Some(args.require_u64("window_id")?),
             window_id => window_id,
         };
         if window_id.is_some_and(|id| !os.addresses(pid, id)) {
             return Err(ToolResult::error(
                 "get_window_state: window_id is out of range. Use a window_id from list_windows.",
-            ));
+            )
+            .with_structured(json!({"code": "window_not_found"})));
         }
         let max_image_dimension = args
             .get("max_image_dimension")
@@ -661,5 +664,40 @@ mod tests {
     fn launch_rejects_float_port() {
         let result = Launch::parse(&json!({"name": "Safari", "webkit_inspector_port": 9222.5}));
         assert!(result.is_err(), "float port 9222.5 must be rejected");
+    }
+}
+
+#[cfg(test)]
+mod window_read_tests {
+    use super::*;
+
+    #[test]
+    fn window_read_rejects_zero_negative_and_string_window_id() {
+        let limits = WalkLimits {
+            max_elements: 100,
+            max_depth: Some(10),
+        };
+        for bad in [json!(0), json!(-5), json!("42"), json!(true)] {
+            let err = WindowRead::parse(
+                &json!({"pid": 100, "window_id": bad}),
+                &OsCapabilities::LINUX,
+                limits,
+            )
+            .err()
+            .expect("invalid window_id must be refused");
+            assert_eq!(
+                err.structured_content.unwrap()["code"],
+                "invalid_arguments",
+                "bad window_id {bad} should yield invalid_arguments"
+            );
+        }
+
+        let ok = WindowRead::parse(
+            &json!({"pid": 100, "window_id": 42}),
+            &OsCapabilities::LINUX,
+            limits,
+        )
+        .expect("positive window_id must parse");
+        assert_eq!(ok.window_id, Some(42));
     }
 }

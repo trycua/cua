@@ -6,7 +6,7 @@
 use super::{
     budget::foreground_budget,
     cursor,
-    element::{desktop_input_space, rounded, screen_point, screenshot_scale},
+    element::{checked_screen_point, desktop_input_space, rounded, screenshot_scale},
     refuse::worked,
     Native,
 };
@@ -18,7 +18,7 @@ use crate::{
     },
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
-        is_wayland, seat_input, window_local_to_output,
+        is_wayland, seat_input,
     },
 };
 use cua_driver_core::os::Sent;
@@ -30,14 +30,9 @@ use cua_driver_core::{
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::{borrow::Cow, time::Duration};
 
-pub(crate) enum Aim {
-    /// Only the drawn cursor moves, to this place on the screen.
-    Cursor((f64, f64)),
-    Window {
-        xid: u64,
-        local: (f64, f64),
-        screen: Option<(f64, f64)>,
-    },
+struct Aim {
+    local: (f64, f64),
+    screen: (f64, f64),
 }
 
 type Act = Aimed<Native, Hover, Aim>;
@@ -73,38 +68,28 @@ impl Native {
     }
 
     async fn hover_aim(&self, input: &Input<Self, Hover>) -> Result<Aim, Refusal> {
-        let (x, y) = input.point.unwrap_or_default();
+        let point = input.point.unwrap_or_default();
         let Some(xid) = input.window_id else {
-            return Ok(Aim::Cursor((x, y)));
+            return Ok(Aim {
+                local: point,
+                screen: point,
+            });
         };
         let scale = screenshot_scale(&self.state, &input.call, input.pid, Some(xid))?;
-        let local = (x * scale, y * scale);
-        let screen = if is_wayland() {
-            let (x, y) = rounded(local);
-            let aimed = spawn_blocking(move || window_local_to_output(xid, x, y)).await;
-            let (x, y) = worked(aimed)?.point;
-            Some((f64::from(x), f64::from(y)))
-        } else {
-            screen_point(xid, local).await
-        };
-        Ok(Aim::Window { xid, local, screen })
+        let local = (point.0 * scale, point.1 * scale);
+        let (screen, _) = checked_screen_point(xid, local).await?;
+        Ok(Aim { local, screen })
     }
 
     async fn hover_show(&self, act: &Act) {
         let id = cursor::key(&act.input.call);
-        let screen = match &act.aim {
-            Aim::Cursor(screen) => {
-                OVERLAY.send(&id, OverlayCommand::Unpin);
-                Some(*screen)
-            }
-            Aim::Window { xid, screen, .. } => {
-                OVERLAY.send(&id, OverlayCommand::PinAbove(*xid));
-                *screen
-            }
-        };
-        if let Some((x, y)) = screen {
-            cursor::reveal(&self.state, &id, x, y, false);
-        }
+        let pin = act
+            .input
+            .window_id
+            .map_or(OverlayCommand::Unpin, OverlayCommand::PinAbove);
+        OVERLAY.send(&id, pin);
+        let (x, y) = act.aim.screen;
+        cursor::reveal(&self.state, &id, x, y, false);
     }
 }
 
@@ -114,20 +99,21 @@ impl Native {
     /// focus or stacking. Other desktops have no hover route.
     async fn bg_hover(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
-        let Aim::Window { xid, local, screen } = aim else {
+        let Some(xid) = input.window_id else {
             return Ok(DeliveryOutcome::untargeted(
                 ActionTransport::AgentCursorOverlay,
             ));
         };
-        if let Some(screen) = screen.filter(|_| !is_wayland()) {
+        if !is_wayland() {
             let id = cursor::key(&input.call);
-            return hover_x11(id, input.pid, xid, rounded(screen), input.action.dwell_ms).await;
+            let at = rounded(aim.screen);
+            return hover_x11(id, input.pid, xid, at, input.action.dwell_ms).await;
         }
         if seat_input::route(input.call.delivery) != Some(Background) {
             return Ok(unseen());
         }
         let owner = input.call.named_cursor().map(str::to_owned);
-        let (target, (x, y)) = ((input.pid, xid), local);
+        let (target, (x, y)) = ((input.pid, xid), aim.local);
         let Ok((_cancellation, dispatch)) =
             seat_input::spawn(&input.call, Background, move |cancel| {
                 let hover = Action::Hover { x, y };

@@ -64,21 +64,58 @@ fn desktop_frame_point(args: &Value) -> Option<(f64, f64)> {
     ))
 }
 
-fn owned_window(pid: u64, window: u64, owner: Option<u32>) -> Result<(), Refusal> {
-    if owner.map(u64::from) == Some(pid) {
-        return Ok(());
+/// Result of probing the owning process of an explicit `window_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOwnerLookup {
+    /// The PID may address this window, including a dialog of its application.
+    Owned(u32),
+    /// The window exists, but the compositor or window server did not report an
+    /// owning PID for it.
+    Unattributed,
+    /// The window was confirmed not to exist.
+    NotFound,
+    /// Window enumeration or platform lookup failed transiently; existence is
+    /// unknown.
+    Unavailable(String),
+}
+
+impl WindowOwnerLookup {
+    /// Adapt an `Option<u32>` lookup where `None` confirms the window does not
+    /// exist.
+    pub fn from_option(owner: Option<u32>) -> Self {
+        owner.map_or(Self::NotFound, Self::Owned)
     }
-    let (code, detail) = match owner {
-        Some(owner) => (
-            RefusalCode::WindowPidMismatch,
-            format!("window_id {window} belongs to pid {owner}, not pid {pid}"),
-        ),
-        None => (
-            RefusalCode::WindowNotFound,
-            format!("window_id {window} no longer exists"),
-        ),
-    };
-    Err(Refusal::new(code, detail).target(u32::try_from(pid).ok(), window))
+
+    fn apply(self, args: &mut Value, window: u64) -> Result<(), Refusal> {
+        let pid = args["pid"].as_u64();
+        let refusal = match (self, pid) {
+            (Self::NotFound, _) => Refusal::new(
+                RefusalCode::WindowNotFound,
+                format!("window_id {window} no longer exists"),
+            ),
+            (Self::Owned(owner), Some(pid)) if pid != u64::from(owner) => Refusal::new(
+                RefusalCode::WindowPidMismatch,
+                format!("window_id {window} belongs to pid {owner}, not pid {pid}"),
+            ),
+            // Without a reliable owner, an explicit PID is still usable.
+            _ if !args["pid"].is_null() => return Ok(()),
+            (Self::Owned(owner), _) => {
+                args["pid"] = owner.into();
+                return Ok(());
+            }
+            (Self::Unattributed, _) => Refusal::new(
+                RefusalCode::InvalidArguments,
+                format!("window_id {window} has no known owner, pass pid explicitly"),
+            )
+            .reason("window_owner_unattributed"),
+            (Self::Unavailable(detail), _) => Refusal::new(
+                RefusalCode::FacilityUnavailable,
+                format!("could not verify owner of window_id {window}: {detail}"),
+            )
+            .reason("window_owner_lookup_failed"),
+        };
+        Err(refusal.target(pid.and_then(|p| p.try_into().ok()), window))
+    }
 }
 
 pub type WindowAtPoint = fn(i64, f64, f64) -> Option<u64>;
@@ -90,7 +127,7 @@ pub struct TargetResolver {
     pub candidates: fn(i64) -> Vec<WindowTargetCandidate>,
     pub point: Option<WindowAtPoint>,
     pub fallback: Option<fn(i64, bool) -> Option<u64>>,
-    pub window_owner: Option<fn(u64) -> Option<u32>>,
+    pub window_owner: Option<fn(u64, Option<u32>) -> WindowOwnerLookup>,
     pub not_found_note: Option<fn(i64) -> Option<String>>,
     pub token_owner: bool,
     pub snapshot_window: bool,
@@ -122,15 +159,14 @@ impl TargetResolver {
         rows: &crate::observations::Observations<S>,
         keyboard: bool,
     ) -> Result<Option<WindowTargetCandidate>, ToolResult> {
-        if let (Some(owner), Some(pid), Some(window_id)) = (
-            self.window_owner.filter(|_| args["scope"] != "desktop"),
-            args["pid"].as_u64(),
-            args["window_id"].as_u64(),
-        ) {
-            let owner = tokio::task::spawn_blocking(move || owner(window_id)).await;
-            if let Err(refusal) = owned_window(pid, window_id, owner.ok().flatten()) {
-                return Err(refusal.into());
-            }
+        let window = crate::tool_args::parse_optional_window_id(args, None)?;
+        let owner = self.window_owner.filter(|_| args["scope"] != "desktop");
+        if let (Some(window_id), Some(owner)) = (window, owner) {
+            let pid = args["pid"].as_u64().and_then(|p| p.try_into().ok());
+            tokio::task::spawn_blocking(move || owner(window_id, pid))
+                .await
+                .unwrap_or_else(|error| WindowOwnerLookup::Unavailable(error.to_string()))
+                .apply(args, window_id)?;
         }
         if self.token_owner {
             crate::element_token::fill_pid_from_token(args, |args| rows.token_owner(args))?;
@@ -138,12 +174,9 @@ impl TargetResolver {
         // A windowless desktop-scope action needs no pid window. A desktop-
         // scope action that names a pid still resolves that pid's window (the
         // coordinates are desktop-frame, the target is the window).
-        let has_pid = args.get("pid").is_some_and(|value| !value.is_null());
-        if (args.get("scope").and_then(Value::as_str) == Some("desktop") && !has_pid)
-            || args.get("window_id").is_some_and(|value| !value.is_null())
-            || args
-                .get("element_token")
-                .is_some_and(|value| !value.is_null())
+        if (args["scope"] == "desktop" && args["pid"].is_null())
+            || window.is_some()
+            || !args["element_token"].is_null()
         {
             return Ok(None);
         }
@@ -316,6 +349,95 @@ pub(crate) fn note_resolved_window(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observations::Observations;
+    use serde_json::json;
+
+    fn fake_owner(wid: u64, expected: Option<u32>) -> WindowOwnerLookup {
+        match wid {
+            42 => WindowOwnerLookup::Owned(777),
+            43 if expected == Some(777) => WindowOwnerLookup::Owned(777),
+            55 => WindowOwnerLookup::Unattributed,
+            66 => WindowOwnerLookup::Unavailable("compositor busy".into()),
+            _ => WindowOwnerLookup::NotFound,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_validates_explicit_window_id_with_or_without_pid() {
+        let mut resolver = TargetResolver::new(|_| Vec::new());
+        resolver.window_owner = Some(fake_owner);
+        let rows = Observations::<()>::default();
+
+        // Bad window_id (0, negative, string) -> invalid_arguments
+        for bad in [json!(0), json!(-1), json!("42")] {
+            let err = resolver
+                .resolve(&mut json!({"window_id": bad}), &rows, false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
+        }
+
+        // Confirmed missing window_id without pid -> window_not_found
+        let err = resolver
+            .resolve(&mut json!({"window_id": 9999}), &rows, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.structured_content.unwrap()["code"], "window_not_found");
+
+        // Confirmed missing window_id with pid -> window_not_found
+        let err = resolver
+            .resolve(&mut json!({"pid": 777, "window_id": 9999}), &rows, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.structured_content.unwrap()["code"], "window_not_found");
+
+        // Known window_id without pid -> fills owning pid
+        let mut args = json!({"window_id": 42});
+        assert!(resolver.resolve(&mut args, &rows, false).await.is_ok());
+        assert_eq!(args["pid"], 777);
+
+        // The platform can accept a helper dialog for its parent process.
+        let mut dialog = json!({"pid": 777, "window_id": 43});
+        resolver.resolve(&mut dialog, &rows, false).await.unwrap();
+        assert_eq!(dialog["pid"], 777);
+
+        // Known window_id with mismatched pid -> window_pid_mismatch
+        let err = resolver
+            .resolve(&mut json!({"pid": 123, "window_id": 42}), &rows, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.structured_content.unwrap()["code"],
+            "window_pid_mismatch"
+        );
+
+        // Live unattributed window: allowed when pid is provided; never falsely WindowNotFound
+        let mut with_pid = json!({"pid": 123, "window_id": 55});
+        assert!(resolver.resolve(&mut with_pid, &rows, false).await.is_ok());
+        let err = resolver
+            .resolve(&mut json!({"window_id": 55}), &rows, false)
+            .await
+            .unwrap_err();
+        let structured = err.structured_content.unwrap();
+        assert_eq!(structured["code"], "invalid_arguments");
+        assert_eq!(structured["reason"], "window_owner_unattributed");
+
+        // Transient listing error: never falsely WindowNotFound
+        let mut with_pid = json!({"pid": 123, "window_id": 66});
+        assert!(resolver.resolve(&mut with_pid, &rows, false).await.is_ok());
+        let err = resolver
+            .resolve(&mut json!({"window_id": 66}), &rows, false)
+            .await
+            .unwrap_err();
+        let structured = err.structured_content.unwrap();
+        assert_eq!(structured["code"], "facility_unavailable");
+        assert_eq!(structured["reason"], "window_owner_lookup_failed");
+    }
 }
 
 /// Normalize a front-to-back enumeration position into the shared

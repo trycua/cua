@@ -12,6 +12,7 @@ use crate::{
     input::{action::spawn_blocking_bounded, Request},
     registry::State,
     wayland,
+    x11::{x11_frame, Frame},
 };
 use anyhow::Result;
 use cua_driver_core::{
@@ -22,35 +23,12 @@ use cua_driver_core::{
     screen_lock::LockScope,
 };
 
-/// Top-left corner on the screen, and size.
-type Frame = ((f64, f64), (u32, u32));
-
-fn x11_frame(xid: u64) -> Result<Frame> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    let size = conn.get_geometry(xid as u32)?;
-    let at = conn
-        .translate_coordinates(xid as u32, root, 0, 0)?
-        .reply()?;
-    let size = size.reply()?;
-    Ok((
-        (f64::from(at.dst_x), f64::from(at.dst_y)),
-        (u32::from(size.width), u32::from(size.height)),
-    ))
-}
-
 fn frame(xid: u64) -> Result<Frame> {
     if !wayland::is_wayland() {
         return x11_frame(xid);
     }
-    let (x, y, width, height) = wayland::window_geometry(xid)
+    let (x, y, width, height) = wayland::window_geometry_checked(xid)?
         .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
-    anyhow::ensure!(
-        width > 0 && height > 0,
-        "Wayland window {xid} has no usable geometry"
-    );
     Ok(((f64::from(x), f64::from(y)), (width, height)))
 }
 
@@ -59,9 +37,7 @@ pub(crate) fn element_local_center(pid: u32, token: &TokenElement, xid: u64) -> 
     local_center_and_size(pid, token, xid).map(|(center, _)| center)
 }
 
-type Center = ((f64, f64), (u32, u32));
-
-fn local_center_and_size(pid: u32, token: &TokenElement, xid: u64) -> Result<Center> {
+fn local_center_and_size(pid: u32, token: &TokenElement, xid: u64) -> Result<Frame> {
     let (x, y, width, height) = crate::atspi::token_bounds(pid, Some(xid), token)?;
     let ((left, top), size) = frame(xid)?;
     let x = f64::from(x) + f64::from(width) / 2.0 - left;
@@ -139,10 +115,41 @@ pub(crate) async fn local_point(xid: u64, (x, y): (f64, f64)) -> Result<(f64, f6
     worked(spawn_blocking(move || desktop_to_window_local(xid, x, y)).await)
 }
 
-/// Screen-absolute place of a window-local point, for the drawn cursor.
-pub(crate) async fn screen_point(xid: u64, (x, y): (f64, f64)) -> Option<(f64, f64)> {
-    let place = spawn_blocking(move || window_local_to_screen(xid, x, y)).await;
-    place.ok()?.ok()
+/// Only the press has to land inside the window. Translate the whole path
+/// against the same frame so a drag can continue beyond an edge.
+pub(crate) async fn checked_x11_screen_points(
+    xid: u64,
+    points: &mut [(f64, f64)],
+) -> Result<(), Refusal> {
+    let ((left, top), (w, h)) = worked(spawn_blocking(move || x11_frame(xid)).await)?;
+    let (x, y) = points[0];
+    crate::input::check_window_local_bounds(xid, (left as i32, top as i32, w, h), x, y)
+        .map_err(input_refusal)?;
+    for (x, y) in points {
+        *x += left;
+        *y += top;
+    }
+    Ok(())
+}
+
+pub(crate) async fn checked_output_point(
+    xid: u64,
+    (x, y): (i32, i32),
+) -> Result<wayland::AimedPoint, Refusal> {
+    worked(spawn_blocking(move || wayland::window_local_to_output(xid, x, y)).await)
+}
+
+pub(crate) async fn checked_screen_point(
+    xid: u64,
+    point: (f64, f64),
+) -> Result<((f64, f64), Option<wayland::AimedPoint>), Refusal> {
+    if wayland::is_wayland() {
+        let output = checked_output_point(xid, rounded(point)).await?;
+        return Ok(((output.point.0.into(), output.point.1.into()), Some(output)));
+    }
+    let mut screen = [point];
+    checked_x11_screen_points(xid, &mut screen).await?;
+    Ok((screen[0], None))
 }
 
 pub(crate) fn screenshot_scale(
@@ -169,6 +176,13 @@ pub(crate) fn scope_unproven(window: u64, why: &anyhow::Error) -> Refusal {
         .target(None, window)
 }
 
+fn token_scope_unproven(index: usize, window: u64, why: &anyhow::Error) -> Refusal {
+    if let Some(stale) = super::refuse::stale_element(index, why) {
+        return stale.target(None, window);
+    }
+    scope_unproven(window, why)
+}
+
 /// Prove from a fresh walk that the token's observed element is still in the
 /// token's window, then carry that element to dispatch. `Ok(None)` without a
 /// token. Refuses before any dispatch.
@@ -185,14 +199,14 @@ pub(crate) async fn prove_token_element(
     else {
         return Ok(None);
     };
-    let (xid, identity) = (*xid, element.identity.clone());
+    let (xid, index, identity) = (*xid, *element_index, element.identity.clone());
     spawn_blocking(move || {
         let element = crate::atspi::WindowElement::Identity(identity);
         crate::atspi::require_window_element(pid, xid, element)
     })
     .await
     .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")))
-    .map_err(|error| scope_unproven(xid, &error))?;
+    .map_err(|error| token_scope_unproven(index, xid, &error))?;
     Ok(Some(TokenElement::new(*element_index, element.clone())))
 }
 

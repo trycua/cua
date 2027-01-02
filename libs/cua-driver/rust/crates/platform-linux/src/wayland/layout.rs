@@ -9,6 +9,19 @@ use super::frame::{DesktopFrame, DesktopSnapshot};
 use super::{is_wayland, logical_layout};
 use cua_driver_core::os::Monitor;
 
+/// A desktop-frame coordinate fell outside every active output in the current
+/// desktop layout.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "desktop point ({x}, {y}) is outside the active desktop layout ({}, {}, {}x{}); call get_desktop_state again",
+    .bounds.0, .bounds.1, .bounds.2, .bounds.3
+)]
+pub struct PointOutsideDesktop {
+    pub x: i32,
+    pub y: i32,
+    pub bounds: (i32, i32, u32, u32),
+}
+
 /// Validate global input points and size the virtual pointer from one
 /// compositor snapshot. Core has already translated screenshot coordinates.
 #[derive(Clone, Debug, Default)]
@@ -43,15 +56,25 @@ impl DesktopInputSpace {
         })
     }
 
-    /// Reject gaps, sleeping outputs and distorted captures before input.
-    /// A single output keeps the existing edge clamping.
+    /// Reject out-of-bounds desktop points, multi-monitor gaps, sleeping
+    /// outputs and distorted captures before sending input.
     pub fn input_layout(&self, x: i32, y: i32) -> anyhow::Result<(i32, i32)> {
         if let Some(snapshot) = &self.snapshot {
             let frame = &snapshot.frame;
-            anyhow::ensure!(
-                frame.outputs.len() <= 1 || frame.output_contains_layout(x, y),
-                "desktop point ({x}, {y}) is not on a powered monitor in the current layout; call get_desktop_state again"
-            );
+            let inside = if frame.outputs.is_empty() {
+                frame.width == 0
+                    || frame.height == 0
+                    || crate::input::bounds_contain(frame.bounds(), x, y)
+            } else {
+                frame.output_contains_layout(x, y)
+            };
+            if !inside {
+                anyhow::bail!(PointOutsideDesktop {
+                    x,
+                    y,
+                    bounds: frame.bounds()
+                });
+            }
             if let Some(distorted) = &self.distorted {
                 distorted.admit(frame, frame.from_layout(x, y), (x, y))?;
             }
@@ -171,5 +194,60 @@ mod tests {
             space.input_layout(225, 60).is_err(),
             "layout (225, 60) is between two outputs"
         );
+    }
+
+    #[test]
+    fn single_output_desktop_refuses_out_of_bounds_points() {
+        let single = DesktopInputSpace {
+            snapshot: Some(DesktopSnapshot {
+                frame: DesktopFrame {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    outputs: vec![FrameOutput {
+                        scale: 1.0,
+                        name: "Virtual-1".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    }],
+                },
+                pointer: None,
+            }),
+            distorted: None,
+        };
+        assert_eq!(single.input_layout(0, 0).unwrap(), (0, 0));
+        assert_eq!(single.input_layout(1919, 1079).unwrap(), (1919, 1079));
+        for bad in [(-1, 100), (100, -5), (1920, 500), (500, 1080), (9999, 9999)] {
+            let err = single.input_layout(bad.0, bad.1).unwrap_err();
+            assert!(
+                err.is::<PointOutsideDesktop>(),
+                "expected PointOutsideDesktop for {bad:?}, got {err:?}"
+            );
+        }
+
+        // Empty-outputs fallback must not narrow width/height via `as i32`.
+        let huge = DesktopInputSpace {
+            snapshot: Some(DesktopSnapshot {
+                frame: DesktopFrame {
+                    x: 0,
+                    y: 0,
+                    width: i32::MAX as u32 + 10,
+                    height: i32::MAX as u32 + 10,
+                    scale: 1.0,
+                    outputs: Vec::new(),
+                },
+                pointer: None,
+            }),
+            distorted: None,
+        };
+        assert_eq!(huge.input_layout(100, 200).unwrap(), (100, 200));
+        assert!(huge
+            .input_layout(-1, 0)
+            .unwrap_err()
+            .is::<PointOutsideDesktop>());
     }
 }

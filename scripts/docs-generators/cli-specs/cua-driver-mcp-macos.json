@@ -414,10 +414,20 @@
       "minimum": 1,
       "type": "number"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "pid": {
       "description": "Process ID that owns the window.",
       "minimum": 1,
       "type": "integer"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
@@ -471,6 +481,11 @@
       ],
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "path": {
       "description": "Menu labels from the top-level menu to the item, e.g. `[\"File\", \"Save As...\"]`\n(1 to 16 labels).",
       "items": {
@@ -486,6 +501,11 @@
       "description": "Process ID of the application that owns the menu.",
       "minimum": 1,
       "type": "integer"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
@@ -581,6 +601,11 @@
       ],
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "modifier": {
       "description": "Modifier keys: cmd, shift, option/alt, ctrl.",
       "items": {
@@ -607,6 +632,11 @@
        "desktop"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -706,6 +736,11 @@
       ],
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "pid": {
       "description": "Target process ID, with window_id. Same as a window target.",
       "type": "integer"
@@ -717,6 +752,11 @@
        "desktop"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -837,6 +877,11 @@
       "description": "Drag-start Y in window-local screenshot pixels. Top-left origin.",
       "type": "number"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "modifier": {
       "description": "Modifier keys held across the entire gesture: cmd/shift/option/ctrl.",
       "items": {
@@ -878,6 +923,11 @@
        "desktop"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -994,6 +1044,11 @@
       "pattern": "^s[0-9a-f]{8}:[0-9]+$",
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "literal": {
       "description": "Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped.",
       "type": "boolean"
@@ -1022,6 +1077,11 @@
        "desktop"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -1132,6 +1192,11 @@
       "pattern": "^s[0-9a-f]{8}:[0-9]+$",
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "key": {
       "description": "Key name.",
       "type": "string"
@@ -1167,6 +1232,11 @@
        "desktop"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -1239,6 +1309,11 @@
       "pattern": "^s[0-9a-f]{8}:[0-9]+$",
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "pid": {
       "description": "Target process ID. Optional with element_token (the token carries the pid).",
       "type": "integer"
@@ -1250,6 +1325,11 @@
        "none"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -1347,6 +1427,11 @@
       "pattern": "^s[0-9a-f]{8}:[0-9]+$",
       "type": "string"
      },
+     "include_tree": {
+      "default": false,
+      "description": "Opt-in: read and attach the target window's post-action accessibility tree in the same round trip after a non-error action.",
+      "type": "boolean"
+     },
      "pid": {
       "description": "Target process ID. Required unless scope is \"desktop\" or element_token is supplied.",
       "type": "integer"
@@ -1367,6 +1452,11 @@
        "desktop"
       ],
       "type": "string"
+     },
+     "screenshot_after": {
+      "default": false,
+      "description": "Opt-in: capture and attach a post-action screenshot in the same round trip after a non-error action.",
+      "type": "boolean"
      },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
@@ -2330,7 +2420,7 @@
    "read_only": false
   },
   {
-   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named. With `scope:\"desktop\"` it acts on the desktop instead.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}",
+   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call, except per-step `screenshot_after` and `include_tree` are rejected (use top-level `observe` instead). All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named. With `scope:\"desktop\"` it acts on the desktop instead.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -2372,7 +2462,7 @@
        "additionalProperties": true,
        "properties": {
         "args": {
-         "description": "Arguments for that tool, as in a direct call. pid and window_id may be left to the batch.",
+         "description": "Arguments for that tool, as in a direct call. pid and window_id may be left to the batch. Use top-level `observe` instead of per-step `screenshot_after` or `include_tree`.",
          "type": "object"
         },
         "tool": {

@@ -86,17 +86,54 @@ pub(crate) fn region_schema(description: &str) -> Value {
         "required":["x","y","width","height"],"properties":{"x":start,"y":start,"width":side,"height":side}})
 }
 
+fn accepts_runtime_argument(tool_name: &str, key: &str) -> bool {
+    match key {
+        "session" => true,
+        key if key == crate::post_action_wait::POST_ACTION_WAIT_ARG => {
+            crate::post_action_wait::accepts(tool_name)
+        }
+        key if key == crate::post_action_verify::SCREENSHOT_AFTER_ARG
+            || key == crate::post_action_verify::INCLUDE_TREE_ARG =>
+        {
+            crate::post_action_verify::accepts(tool_name)
+        }
+        key if key == crate::ui_tree_revision::UI_TREE_REVISION_ARG => {
+            crate::ui_tree_revision::accepts(tool_name)
+        }
+        "capture_filter" | "region" => {
+            matches!(tool_name, "get_window_state" | "get_desktop_state")
+        }
+        key if key == "capture_id" || key == crate::coordinate_space::COORDINATE_SPACE_ARG => {
+            matches!(tool_name, "get_window_state" | "get_desktop_state")
+                || crate::coordinate_space::accepts(tool_name)
+        }
+        _ => false,
+    }
+}
+
 /// The argument names absent from the tool's advertised closed schema, as one
 /// refusal message that also lists the accepted names, so the caller can fix
 /// every name in one retry instead of guessing one at a time.
 pub(crate) fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
-    let schema = advertised_runtime_input_schema(&def.name, &def.input_schema);
-    if schema["additionalProperties"] != false {
+    if def.input_schema["additionalProperties"] != false {
         return None;
     }
+    let supplied = args.as_object()?;
+    if let Some(properties) = def
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    {
+        if supplied
+            .keys()
+            .all(|name| properties.contains_key(name) || accepts_runtime_argument(&def.name, name))
+        {
+            return None;
+        }
+    }
+    let schema = advertised_runtime_input_schema(&def.name, &def.input_schema);
     let properties = schema.get("properties").and_then(Value::as_object);
-    let unknown: Vec<&str> = args
-        .as_object()?
+    let unknown: Vec<&str> = supplied
         .keys()
         .filter(|name| !properties.is_some_and(|properties| properties.contains_key(*name)))
         .map(String::as_str)
@@ -454,6 +491,14 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
         properties
             .entry(crate::post_action_wait::POST_ACTION_WAIT_ARG)
             .or_insert_with(crate::post_action_wait::schema);
+    }
+    if crate::post_action_verify::accepts(tool_name) {
+        properties
+            .entry(crate::post_action_verify::SCREENSHOT_AFTER_ARG)
+            .or_insert_with(crate::post_action_verify::screenshot_after_schema);
+        properties
+            .entry(crate::post_action_verify::INCLUDE_TREE_ARG)
+            .or_insert_with(crate::post_action_verify::include_tree_schema);
     }
     // Dispatch checks `ui_tree_revision` before delivery (see
     // `crate::ui_tree_revision`).

@@ -77,10 +77,11 @@ pub(crate) fn def() -> ToolDef {
     ToolDef {
         name: RUN_STEPS_TOOL.into(),
         description: "Run up to 64 known actions in order (60 s total). Each step takes the same \
-            arguments and safeguards as a direct call. All steps are checked before the first one \
-            runs, and the batch stops at the first action that fails. Add `observe:{}` for a final \
-            window diff, even with one action. A final get_window_state step becomes the \
-            observation.\n\
+            arguments and safeguards as a direct call, except per-step `screenshot_after` and \
+            `include_tree` are rejected (use top-level `observe` instead). All steps are checked \
+            before the first one runs, and the batch stops at the first action that fails. Add \
+            `observe:{}` for a final window diff, even with one action. A final get_window_state \
+            step becomes the observation.\n\
             \n\
             Take each `element_token` from the read before the batch. For a control that an earlier \
             step reveals, end the batch there, read the window and send another batch. A step that \
@@ -102,7 +103,7 @@ pub(crate) fn def() -> ToolDef {
                         "type": "object",
                         "properties": {
                             "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
-                            "args": { "type": "object", "description": "Arguments for that tool, as in a direct call. pid and window_id may be left to the batch." }
+                            "args": { "type": "object", "description": "Arguments for that tool, as in a direct call. pid and window_id may be left to the batch. Use top-level `observe` instead of per-step `screenshot_after` or `include_tree`." }
                         },
                         "additionalProperties": true
                     }
@@ -601,6 +602,9 @@ fn split_step(raw: &Value) -> Result<(&str, Value), String> {
              window with `observe` or get_window_state"
         ));
     }
+    if let Some(detail) = crate::post_action_verify::reject_in_step_detail(raw) {
+        return Err(detail);
+    }
     // An extra field that is empty (`"args2": {}`, `null`) says nothing.
     let mut fields = object.iter().filter(|(key, value)| {
         !matches!(key.as_str(), "tool" | "args")
@@ -799,6 +803,11 @@ fn validate(registry: &Session<impl Os>, tool: &str, args: &Value) -> Result<(),
     let def = registry
         .get_def(tool)
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;
+    if tool != OBSERVE_TOOL {
+        if let Some(detail) = crate::post_action_verify::reject_in_step_detail(args) {
+            return Err(detail);
+        }
+    }
     if let Some(detail) = crate::wire::unknown_argument(def, args) {
         return Err(format!("unknown {detail}"));
     }

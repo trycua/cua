@@ -191,6 +191,11 @@ impl<B: Os> Session<B> {
             );
         }
         crate::action_target::normalize_action_target(name, &mut args)?;
+        let post_verify = if step {
+            crate::post_action_verify::PostActionVerify::default()
+        } else {
+            crate::post_action_verify::take_from_args(name, &mut args)?
+        };
         crate::action_target::enforce_delivery_target(name, &args)?;
         let operation = d.operations.get(name).copied();
         // Target resolution can enumerate OS windows. Reject protected destinations first.
@@ -240,7 +245,7 @@ impl<B: Os> Session<B> {
             frames.map(name, &mut args, live, captures, &mut call)?;
         }
         use crate::wire::Operation::*;
-        let candidate = match (operation, B::TARGETS) {
+        let mut candidate = match (operation, B::TARGETS) {
             (
                 Some(
                     op
@@ -341,7 +346,7 @@ impl<B: Os> Session<B> {
             };
             let mut target = Target::from_args(&args);
             target.prompt = body.prompt();
-            Ok(Command {
+            let command = Command {
                 name: name.into(),
                 body,
                 target,
@@ -353,9 +358,19 @@ impl<B: Os> Session<B> {
                 source: Source::Wire(args.clone()),
                 read_only: def.read_only,
                 internal_view: view,
-            })
+            };
+            let verify_target = (!step && post_verify.requested()).then(|| {
+                let window = command.window().or_else(|| {
+                    candidate
+                        .as_ref()
+                        .map(|c| c.window_id)
+                        .filter(|&id| id != 0)
+                });
+                (command.resolved_pid(), window, command.target.snapshot)
+            });
+            Ok((command, verify_target))
         };
-        let command = decode()?;
+        let (command, mut verify_target) = decode()?;
         let attach = command.existing_profile();
         let mut outcome = Box::pin(self.run(WireRequest(command))).await;
         if let (Err(Refusal::NeedsConsent(prompt)), Some(provider)) = (&outcome, &d.provider) {
@@ -370,7 +385,9 @@ impl<B: Os> Session<B> {
                 }
             })?)
             .map_err(|e| refusal(e, self.life.label.as_deref()))?;
-            outcome = Box::pin(self.run(WireRequest(decode()?))).await;
+            let (retry, target) = decode()?;
+            verify_target = target;
+            outcome = Box::pin(self.run(WireRequest(retry))).await;
         }
         let mut result = outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?;
         if result.is_error != Some(true) && result.action_record.is_some() {
@@ -380,6 +397,9 @@ impl<B: Os> Session<B> {
                 reply::checked_action(&result)
                     .map_err(|e| output_mismatch(name, "action_outcome_mismatch", e))?;
             } else {
+                if let Some(resolved) = candidate.take_if(|_| verify_target.is_some()) {
+                    result = crate::window_target::note_resolved_window(result, &resolved);
+                }
                 publish_action_result(&mut result)
                     .map_err(|e| output_mismatch(name, "action_outcome_mismatch", e))?
             }
@@ -392,6 +412,36 @@ impl<B: Os> Session<B> {
         }
         if let Some(candidate) = candidate {
             result = crate::window_target::note_resolved_window(result, &candidate)
+        }
+        if let Some((mut pid, mut window, snapshot)) =
+            verify_target.filter(|_| result.is_error != Some(true))
+        {
+            if let Some((owner, id)) = snapshot
+                .filter(|_| pid.is_none() || window.is_none())
+                .and_then(|snap| self.observations().window_of(snap))
+                .filter(|&(owner, id)| {
+                    owner > 0
+                        && id != 0
+                        && pid.is_none_or(|p| p == owner as u32)
+                        && window.is_none_or(|w| w == id)
+                })
+            {
+                pid = Some(owner as u32);
+                window = Some(id);
+            }
+            crate::post_action_verify::attach(
+                self,
+                post_verify,
+                call.desktop_scope,
+                call.display_id(),
+                args.get("session")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                pid,
+                window,
+                &mut result,
+            )
+            .await;
         }
         Ok(result)
     }

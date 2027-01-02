@@ -36,6 +36,10 @@ const WINDOW: WindowTarget = WindowTarget {
     window: WindowId(9),
 };
 
+tokio::task_local! {
+    pub(crate) static MENU_WINDOW: std::cell::Cell<u64>;
+}
+
 /// The caller of every read here that names no other.
 const SESSION: &str = "reader";
 
@@ -149,15 +153,32 @@ impl<const OS: char> Os for Fake<OS> {
         _ => Platform::Windows,
     };
     const TARGETS: Option<crate::window_target::TargetResolver> = if OS == 'M' {
-        Some(crate::window_target::TargetResolver::new(|_| {
-            vec![crate::window_target::WindowTargetCandidate {
+        let mut targets = crate::window_target::TargetResolver::new(|pid| {
+            let mut windows = vec![crate::window_target::WindowTargetCandidate {
                 window_id: 8_675_434,
                 transient_for: None,
                 title: "notes.txt".into(),
                 app_name: Some("Editor".into()),
                 is_on_screen: true,
-            }]
-        }))
+            }];
+            if pid == i64::from(WINDOW.pid.0) {
+                windows.push(crate::window_target::WindowTargetCandidate {
+                    window_id: WINDOW.window.0,
+                    title: "draft.txt".into(),
+                    ..windows[0].clone()
+                });
+            }
+            windows
+        });
+        targets.fallback = Some(|_, _| Some(WINDOW.window.0));
+        targets.menu = Some(|_| {
+            Some(
+                MENU_WINDOW
+                    .try_with(std::cell::Cell::get)
+                    .unwrap_or(8_675_434),
+            )
+        });
+        Some(targets)
     } else {
         None
     };

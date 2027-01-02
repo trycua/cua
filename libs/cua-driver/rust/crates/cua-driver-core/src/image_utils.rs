@@ -624,6 +624,48 @@ mod tests {
     }
 
     #[test]
+    fn browser_png_to_jpeg_matches_the_rgb_reference_with_and_without_a_cap() {
+        let frame = gradient_frame(79, 43);
+        let rgba_png = frame.clone().into_png().unwrap();
+        let rgb = image::load_from_memory_with_format(&rgba_png, ImageFormat::Png)
+            .unwrap()
+            .into_rgb8();
+        let mut rgb_png = Vec::new();
+        PngEncoder::new(&mut rgb_png)
+            .write_image(
+                rgb.as_raw(),
+                frame.width,
+                frame.height,
+                ColorType::Rgb8.into(),
+            )
+            .unwrap();
+
+        // Both browser inputs have the same RGB samples. Use the raw-frame
+        // resampler in this build, then explicitly drop alpha for the oracle.
+        for cap in [0, 79, 37, 1] {
+            let resized = resize_png_if_needed(&rgba_png, cap).unwrap();
+            let pixels = image::load_from_memory_with_format(&resized, ImageFormat::Png)
+                .unwrap()
+                .into_rgb8();
+            let (width, height) = pixels.dimensions();
+            for quality in [45, 95] {
+                let mut expected = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, quality)
+                    .encode(pixels.as_raw(), width, height, ColorType::Rgb8.into())
+                    .unwrap();
+                for source in [&rgb_png, &rgba_png] {
+                    let (jpeg, w, h) = RgbaFrame::from_png(source)
+                        .unwrap()
+                        .encode(cap, ScreenshotEncoding::Jpeg { quality })
+                        .unwrap();
+                    assert_eq!((w, h), (width, height));
+                    assert_eq!(jpeg, expected, "cap {cap}, quality {quality}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn jpeg_keeps_the_resized_dimensions() {
         let frame = gradient_frame(300, 200);
         let decoded = RgbaFrame::from_png(&frame.clone().into_png().unwrap()).unwrap();

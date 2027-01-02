@@ -145,7 +145,7 @@ An app may still raise a dialog or take focus in response to background input. A
 
 On an isolated Linux X11 desktop with AT-SPI, system GTK 3 introspection, Python 3.11+ and the MCP Python client 1.x, run `python3 demo.py /absolute/path/to/cua-driver` from this directory. The demo owns its fixture. It demonstrates a changing preview between turns and during a call, stale input refusal, multiple checked actions, a dialog and an explicit mid-program stop. Add `--supervised` to exercise interruption through the console.
 
-The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, foreground hover with a native tooltip, interruption on a failed check, Stop, and the desktop surface switching `computer` between two apps with a recording, alongside the ordinary SDK checks.
+The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, foreground hover with a native tooltip, interruption on a failed check, Stop, the refusal of a recording without `--desktop`, and the desktop surface switching `computer` between two apps with a recording, alongside the ordinary SDK checks.
 
 On a Mac with the local app already authorized, use these commands from the repository root.
 

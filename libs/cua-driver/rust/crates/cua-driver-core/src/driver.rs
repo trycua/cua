@@ -673,6 +673,9 @@ impl<O: Os> Session<O> {
     pub async fn run<R: Request<O>>(&self, req: R) -> Result<R::Output, Refusal> {
         let _call = self.admit()?;
         let mut command = req.command();
+        if let Some(grant) = crate::desktop_state::Dispatch::desktop_grant() {
+            grant.admit(&command).map_err(ToolResult::from)?;
+        }
         let policy = self
             .exclusions
             .as_ref()
@@ -1011,6 +1014,16 @@ impl<O: Os> Command<O> {
             _ => u32::try_from(self.target.pid?).ok()?,
         };
         (pid > 0).then_some(pid)
+    }
+
+    /// Whether an action names no app or window. It then goes to a desktop
+    /// coordinate or to whatever holds the keyboard focus.
+    pub(crate) fn acts_on_desktop(&self) -> bool {
+        crate::lanes::is_physical_desktop_action(&self.name)
+            && (self.target.scope == crate::screen_lock::LockScope::DesktopInput
+                || self.resolved_pid().is_none()
+                    && self.window().is_none()
+                    && self.target.drag_windows.is_empty())
     }
 
     fn admits_locked_window_input(&self) -> bool {

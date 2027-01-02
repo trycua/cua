@@ -309,7 +309,19 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         (-32602, "unknown tool")
     );
 
-    // Unlisted registry calls keep their original protocol semantics.
+    // Unlisted whole-display tools need the host's grant, in a batch too.
+    let click = json!({"scope":"desktop","x":1,"y":1});
+    for (name, arguments) in [
+        ("get_desktop_state", json!({})),
+        ("click", click.clone()),
+        ("run_steps", json!({"steps":[{"click":click}]})),
+    ] {
+        let reply = packed.call(name, arguments);
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        assert!(text(&reply).contains("--desktop"), "{name}: {reply}");
+    }
+
+    // Other unlisted registry calls keep their original protocol semantics.
     for (name, arguments) in [
         ("get_recording_state", json!({})),
         ("get_config", json!({})),
@@ -337,6 +349,7 @@ fn packed_inventory_is_identical_across_session_preferences() {
     let expected = client.tools();
     for options in [
         &["--direct", "--allow-foreground"][..],
+        &["--direct", "--desktop"],
         &["--foreground"],
         &[
             "--direct",

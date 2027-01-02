@@ -31,6 +31,19 @@ window watch checks identity, geometry and surface safety before each action.
 `--legacy-mcp` (including with `--socket`), `--text-only` and embedded hosts
 advertise the full individual tool surface below.
 
+A packed client can also call some tools that the packed list leaves out. Those
+that use the whole display are refused unless the host starts the server with
+`--desktop`:
+
+| Call | `mcp` options it needs |
+| --- | --- |
+| `get_desktop_state`, `start_recording` | `--desktop` |
+| Input with a desktop target, `scope: "desktop"` or no target at all | `--desktop --foreground` |
+
+The same rule covers each step of `run_steps`. The options only narrow what the
+client may do. The daemon's policy, capability manifest and excluded apps still
+apply. The full tool surface, one-shot CLI calls and the SDKs do not use them.
+
 ## Observe: tree and pixels together
 
 `get_window_state(pid, window_id)` returns the window's accessibility tree and

@@ -19,7 +19,9 @@ desktop, delivers input and checks the target before each action.
 The [TypeScript example](#run-the-typescript-controller) starts
 `cua-driver mcp` over stdio. From `tools/list`, expose these three tools
 when available. Check each requested name against the same list before
-dispatch, since some unlisted tools remain callable by name.
+dispatch, since some unlisted tools remain callable by name. Unlisted tools
+that use the whole display are refused unless you start the server with
+`--desktop`.
 
 | Tool | When to use it |
 | --- | --- |

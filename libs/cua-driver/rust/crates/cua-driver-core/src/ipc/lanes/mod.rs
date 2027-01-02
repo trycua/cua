@@ -24,6 +24,7 @@ use crate::{
     image_defaults::ImageDefaults,
     mcp_wire::{validate_request_envelope, ProtocolEra, ProtocolSession},
     protocol::{Request, Response},
+    restrictions::DesktopGrant,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -58,8 +59,22 @@ pub struct LiveGrant {
     /// Permit window activation independently of foreground input.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_foreground: bool,
+    /// Whole-display calls by name. Input to the display needs `foreground`
+    /// too. A daemon from before this field refuses the session.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub desktop: bool,
     #[serde(skip_serializing_if = "ImageDefaults::is_empty")]
     pub image: ImageDefaults,
+}
+
+impl LiveGrant {
+    /// What core checks on each call the client makes by name.
+    pub fn display(&self) -> DesktopGrant {
+        DesktopGrant {
+            desktop: self.desktop,
+            foreground: self.foreground,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -301,7 +316,8 @@ pub async fn acknowledge(
     #[cfg(windows)]
     let mapping = frames.handle.wire_id().to_string();
     let mut fields = json!({
-        "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
+        "session_begin":true, "version":VERSION, "session":session, "mapping":mapping,
+        "desktop_grant":true
     });
     let documents = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
     if !documents.is_empty() {
@@ -358,6 +374,20 @@ fn require_exclusions(required: &[String], acknowledgement: &Value) -> Result<()
     Ok(())
 }
 
+// An absent `desktop` field is a narrower grant that a daemon from before
+// the field accepts and never checks. Only its acknowledgement tells.
+fn require_desktop_grant(surface: Surface, acknowledgement: &Value) -> Result<()> {
+    let Surface::Live(grant) = surface else {
+        return Ok(());
+    };
+    ensure!(
+        grant.display().is_full() || acknowledgement["desktop_grant"] == true,
+        "The running daemon is older than this client and would not limit whole-display tools \
+         to what --desktop and --foreground allow. Stop it with `cua-driver stop` and retry"
+    );
+    Ok(())
+}
+
 impl Client {
     /// Refuses a daemon from before this protocol instead of downgrading.
     pub async fn connect(path: &str, surface: Surface) -> Result<Self> {
@@ -390,10 +420,14 @@ impl Client {
             .context("daemon closed during session setup")?;
         let ack: DaemonResponse = serde_json::from_slice(&ack)?;
         if !ack.ok {
-            bail!(
-                "{}",
-                ack.error.as_deref().unwrap_or("daemon rejected session")
-            );
+            let error = ack.error.as_deref().unwrap_or("daemon rejected session");
+            if matches!(surface, Surface::Live(grant) if grant.desktop) {
+                bail!(
+                    "{error}. A daemon from before --desktop refuses it. Stop an older one with \
+                     `cua-driver stop` and retry"
+                );
+            }
+            bail!("{error}");
         }
         let result = ack.result.context("missing session acknowledgement")?;
         ensure!(
@@ -406,6 +440,7 @@ impl Client {
         );
         let required = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
         require_exclusions(&required, &result)?;
+        require_desktop_grant(surface, &result)?;
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");
         #[cfg(unix)]

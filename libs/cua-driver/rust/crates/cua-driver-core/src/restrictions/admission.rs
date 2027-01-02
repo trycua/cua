@@ -9,7 +9,6 @@ use crate::{
     driver::{Body, Command, Outcome},
     engine::NativeCommand,
     os::{Os, Refusal, RefusalCode, WindowRecord},
-    screen_lock::LockScope,
     CaptureFilter,
 };
 use std::sync::Arc;
@@ -63,10 +62,7 @@ impl Exclusions {
         }
         // A desktop coordinate or the current keyboard focus is not a stable
         // recipient. Require a native target when enforcing app exclusions.
-        if crate::lanes::is_physical_desktop_action(name)
-            && (command.target.scope == LockScope::DesktopInput
-                || pid.is_none() && window.is_none() && command.target.drag_windows.is_empty())
-        {
+        if command.acts_on_desktop() {
             return Err(excluded_target());
         }
         // These paths can obtain arbitrary desktop pixels or operate on an

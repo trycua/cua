@@ -1331,7 +1331,7 @@ pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, grant.pid.is_some()))
+    rt.block_on(session(driver, grant))
 }
 
 fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
@@ -1350,13 +1350,14 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
     (live, viewer)
 }
 
-async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
+async fn session(mut driver: Driver, grant: Grant) -> Result<()> {
+    let scoped = grant.pid.is_some();
     // The desktop surface routes browser and unlisted registry calls
     // through the same transport session.
     let desktop = if scoped {
         None
     } else {
-        let desktop = transport::Desktop::load(driver.sdk.clone()).await?;
+        let desktop = transport::Desktop::load(driver.sdk.clone(), grant.display()).await?;
         driver.transport = Some(desktop.transport().into());
         Some(desktop)
     };
@@ -1402,7 +1403,7 @@ where
         )),
         Surface::Cli => Some(transport::Desktop::registry(sdk, Registry::Cli)),
         Surface::Live(_) if scoped => None,
-        Surface::Live(_) => Some(transport::Desktop::from_adapter(sdk)),
+        Surface::Live(_) => Some(transport::Desktop::from_adapter(sdk, grant.display())),
     };
     let transport = desktop.as_ref().map(|d| d.transport().to_owned());
     let session = lanes::WindowSessionId(

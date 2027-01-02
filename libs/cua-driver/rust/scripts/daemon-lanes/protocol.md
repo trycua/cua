@@ -21,18 +21,28 @@ driver interface. Public MCP clients continue to speak ordinary MCP.
 
 | Surface | Fields | Scope |
 | --- | --- | --- |
-| live | pid, foreground, allow_foreground?, image? | A bound PID exposes only computer. An unbound session starts without a selection. |
+| live | pid, foreground, allow_foreground?, desktop?, image? | A bound PID exposes only computer. An unbound session starts without a selection. |
 | tools | text_only | The policy-filtered MCP registry, including existing metadata and skill methods. |
 | cli | none | The same daemon call path with CLI response and ownership rules. |
 
 An optional `allow_foreground: true` permits app and browser activation while
 keeping input and capture in background mode. The broader `foreground: true`
 also enables foreground input. Both remain subject to the daemon policy.
+An optional `desktop: true` admits whole-display registry calls made by name,
+such as `get_desktop_state`. Desktop input needs `foreground: true` as well.
+Without it, core refuses those calls, including as `run_steps` steps. A daemon
+from before this field rejects the session instead of ignoring the field.
+An absent field grants nothing, so an earlier client gets no whole-display
+access from a newer daemon.
 An optional `image` object overrides saved settings for this connection.
 It accepts `format` (`png` or `jpeg`) and `quality` (1 to 95).
 
 3. Check the normal daemon acknowledgement. Its result contains
    `session_begin: true`, version 1, the daemon-minted session and a mapping.
+   `desktop_grant: true`, on every surface, says that the daemon checks the
+   desktop grant of live sessions. Without it, a live client that holds less
+   than both `desktop` and `foreground` must close the connection: an older
+   daemon would accept the session and let every whole-display call through.
    On Unix, receive the first byte with `recvmsg`. One ASCII space before the
    JSON carries one read-only descriptor with `SCM_RIGHTS`. Send the space,
    rights and entire acknowledgement in the same `sendmsg`. A Linux relay

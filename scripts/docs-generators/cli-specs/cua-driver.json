@@ -51,6 +51,13 @@
     },
     {
      "default_value": false,
+     "help": "Let the client use whole-display tools by name, such as get_desktop_state and start_recording. Add --foreground to also allow desktop input",
+     "hidden": false,
+     "name": "desktop",
+     "short_name": null
+    },
+    {
+     "default_value": false,
      "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
      "hidden": false,
      "name": "embedded",
@@ -212,6 +219,13 @@
      "help": "Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background",
      "hidden": false,
      "name": "allow-foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Let the client use whole-display tools by name, such as get_desktop_state and start_recording. Add --foreground to also allow desktop input",
+     "hidden": false,
+     "name": "desktop",
      "short_name": null
     },
     {

@@ -665,6 +665,25 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                "mcp --socket /s --desktop",
+                Some(Grant {
+                    desktop: true,
+                    ..Default::default()
+                }),
+                false,
+                false,
+            ),
+            (
+                "mcp --desktop --foreground",
+                Some(Grant {
+                    desktop: true,
+                    foreground: true,
+                    ..Default::default()
+                }),
+                false,
+                true,
+            ),
         ] {
             let options = mcp(line);
             assert_eq!(options.live(), live, "{line}");
@@ -683,6 +702,10 @@ mod tests {
             "mcp --foreground --socket /s",
             "mcp --foreground --embedded",
             "mcp --allow-foreground --legacy-mcp",
+            "mcp --desktop --legacy-mcp",
+            "mcp --desktop --text-only",
+            "mcp --desktop --embedded",
+            "mcp --pid 5 --desktop",
             "mcp --image-format jpeg --text-only",
             "mcp --pid 0",
             "mcp --pid 2147483648",

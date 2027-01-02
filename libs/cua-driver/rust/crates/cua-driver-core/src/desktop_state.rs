@@ -11,6 +11,7 @@ mod machine;
 mod undo;
 use crate::image_utils::{EncodedScreenshot, RgbaFrame};
 use crate::lanes::{DesktopLease, WindowLease};
+use crate::restrictions::DesktopGrant;
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
@@ -141,6 +142,8 @@ pub struct Dispatch {
     window_frame: Option<WindowFrameSlot>,
     frame_sink: Option<FrameSink>,
     replay: Option<Arc<OnceLock<CaptureCheck>>>,
+    /// Set for a packed client's call. See [`DesktopGrant::scope`].
+    pub(crate) desktop_grant: Option<DesktopGrant>,
 }
 
 impl Dispatch {
@@ -276,6 +279,10 @@ impl Dispatch {
         read: F,
     ) -> (F::Output, Option<EncodedScreenshot>) {
         Self::with_frame_sink(FrameSink::Binary, read).await
+    }
+
+    pub(crate) fn desktop_grant() -> Option<DesktopGrant> {
+        CURRENT.try_with(|d| d.desktop_grant).ok().flatten()
     }
 
     pub(crate) fn frame_sink() -> Option<FrameSink> {

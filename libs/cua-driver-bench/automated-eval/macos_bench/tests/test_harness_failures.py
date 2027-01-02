@@ -626,6 +626,10 @@ class LeftoverChildTest(TempDirTest):
 
 SERVER = r"""
 import json, os, sys
+if "--help" in sys.argv:
+    print(os.environ.get("HELP", ""))
+    sys.exit(0)
+open(os.environ["ARGS"], "a").write(" ".join(sys.argv[1:]) + "\n")
 open(os.environ["PIDS"], "a").write(f"{os.getpid()}\n")
 for line in sys.stdin:
     message = json.loads(line)
@@ -644,12 +648,18 @@ class RecorderClientTest(TempDirTest):
         self.pids = self.tmp / "pids"
         self.recorder = self.recorder_with([])
 
-    def recorder_with(self, noise: list[str]) -> recorder.CuaRecorder:
+    def recorder_with(self, noise: list[str], usage: str = "") -> recorder.CuaRecorder:
         binary = self.tmp / "cua-driver"
         (self.tmp / "server.py").write_text(SERVER)
-        binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{self.tmp / "server.py"}"\n')
+        binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{self.tmp / "server.py"}" "$@"\n')
         binary.chmod(0o755)
-        env = {**os.environ, "PIDS": str(self.pids), "NOISE": json.dumps(noise)}
+        env = {
+            **os.environ,
+            "PIDS": str(self.pids),
+            "ARGS": str(self.tmp / "args"),
+            "NOISE": json.dumps(noise),
+            "HELP": usage,
+        }
         return recorder.CuaRecorder(binary, "socket", env)
 
     def test_interrupted_connect_leaves_no_client_behind(self) -> None:
@@ -669,6 +679,17 @@ class RecorderClientTest(TempDirTest):
                 self.assertFalse(client.start(self.tmp / "out"))
                 client.close()
                 self.assertIn("refused", client.last_error)
+
+    def test_desktop_is_requested_only_from_a_driver_that_offers_it(self) -> None:
+        for usage, flags in (("--desktop", "--desktop "), ("--socket <PATH>", "")):
+            with self.subTest(usage):
+                (self.tmp / "args").unlink(missing_ok=True)
+                client = self.recorder_with([], usage)
+                client.start(self.tmp / "out")
+                client.close()
+                self.assertEqual(
+                    (self.tmp / "args").read_text(), f"mcp {flags}--socket socket\n"
+                )
 
     def test_failed_recordings_leave_no_client_behind(self) -> None:
         for n in range(3):

@@ -1,7 +1,7 @@
 # Production input proof preparation
 
 `production_realapp_proof.py` prepares a repeatable v3 native proof through
-`cua-driver mcp --direct`. Each agent owns a separate Driver process. No test
+`cua-driver mcp --direct --desktop`. Each agent owns a separate Driver process. No test
 signer, operator grant, input socket mutation command, or extra approval UI is
 used. Existing signed runners and their historical results remain unchanged.
 

@@ -777,6 +777,39 @@ async fn a_desktop_click_skips_inheritance_without_forgetting_the_tokens_window(
     assert_eq!(key["window_id"], 9);
 }
 
+/// The registry, and so `run_steps`, is reachable by name from packed MCP.
+#[tokio::test]
+async fn a_batch_cannot_reach_the_desktop_without_the_connections_grant() {
+    use crate::restrictions::DesktopGrant;
+    let harness = Harness::new();
+    let grant = |desktop, foreground| DesktopGrant {
+        desktop,
+        foreground,
+    };
+    for desktop in [
+        json!({"scope": "desktop", "x": 1, "y": 2}),
+        json!({"target": {"kind": "desktop", "display_id": "primary"}, "x": 1, "y": 2}),
+    ] {
+        let batch = json!({"steps": [
+            {"scroll": {"pid": 8_675_461, "window_id": 7, "direction": "down"}},
+            {"click": desktop},
+        ]});
+        for grant in [grant(false, false), grant(false, true), grant(true, false)] {
+            let (scrolls, clicks) = (harness.hits("scroll"), harness.hits("click"));
+            let result = grant.scope(harness.run(batch.clone())).await;
+            assert_eq!(result.is_error, Some(true), "{grant:?}");
+            let report = result.structured_content.as_ref().unwrap();
+            assert_eq!(report["failed_step"], 1, "{report}");
+            assert_eq!(report["steps"][1]["code"], "permission_denied", "{report}");
+            assert!(text(&result).contains("--desktop and --foreground"));
+            assert_eq!(harness.hits("scroll"), scrolls + 1);
+            assert_eq!(harness.hits("click"), clicks);
+        }
+        let result = grant(true, true).scope(harness.run(batch)).await;
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    }
+}
+
 // #8090: a step's own typed window target names its window; the batch's
 // window and an earlier step's window must not be added beside it.
 #[tokio::test]

@@ -43,6 +43,119 @@ fn default_and_foreground_grants_keep_the_released_wire_shape() {
             json!({"kind":"live","pid":null,"foreground":foreground})
         );
     }
+    let grant = lanes::LiveGrant {
+        desktop: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        json!(grant),
+        json!({"pid":null,"foreground":false,"desktop":true})
+    );
+}
+
+/// Nothing here may send input: no connection holds both grants.
+#[tokio::test]
+async fn a_packed_client_needs_the_desktop_grant_for_whole_display_tools() {
+    let driver = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
+    let path = driver.daemon_socket().expect("test daemon");
+    let click = json!({"scope":"desktop","x":1,"y":1});
+    let screen = json!({"metadata_only":"display"});
+    let calls = [
+        ("get_desktop_state", screen, false),
+        ("click", click.clone(), true),
+        ("run_steps", json!({"steps":[{"click":click}]}), true),
+    ];
+    for desktop in [false, true] {
+        let surface = Surface::Live(lanes::LiveGrant {
+            desktop,
+            ..Default::default()
+        });
+        let mut client = Client::connect(path, surface).await.unwrap();
+        lanes::send(&mut client.writer, &request(1, "initialize"))
+            .await
+            .unwrap();
+        assert!(reply(&mut client, 1).await["result"].is_object());
+        for (id, (name, args, input)) in (2..).zip(&calls) {
+            let mut command = request(id, "tools/call");
+            command["params"] = json!({"name":name,"arguments":args});
+            lanes::send(&mut client.writer, &command).await.unwrap();
+            let receipt = reply(&mut client, id).await;
+            let refused = receipt.to_string().contains("was not granted");
+            assert_eq!(refused, !desktop || *input, "{desktop} {name}: {receipt}");
+            if refused {
+                assert_eq!(receipt["result"]["isError"], true, "{receipt}");
+                let text = receipt["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains("--desktop"), "{text}");
+                assert_eq!(text.contains("--foreground"), *input, "{text}");
+            }
+        }
+    }
+}
+
+/// A client from before `desktop` sends no such field and ignores what the
+/// daemon now acknowledges. It gets no whole-display access either.
+#[tokio::test]
+async fn an_earlier_packed_client_gets_no_desktop_grant() {
+    let driver = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
+    let path = driver.daemon_socket().expect("test daemon");
+    for foreground in [false, true] {
+        let stream = LocalIpcStream::connect(path, ConnectPolicy::REQUEST)
+            .await
+            .unwrap();
+        // Reading plain bytes drops the frame descriptor, not the control data.
+        let (read, mut write) = tokio::io::split(stream);
+        let mut lines = lanes::Lines::new(BufReader::new(read), lanes::MAX_REPLY);
+        let mut replies = Vec::new();
+        for command in [
+            json!({"method":"session_begin","args":{"version":1,"surface":
+                {"kind":"live","pid":null,"foreground":foreground}}}),
+            request(1, "initialize"),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":
+                {"name":"get_desktop_state","arguments":{"metadata_only":"display"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":
+                {"name":"click","arguments":{"scope":"desktop","x":1,"y":1}}}),
+        ] {
+            lanes::send(&mut write, &command).await.unwrap();
+            let line = timeout(Duration::from_secs(5), lines.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            replies.push(serde_json::from_slice::<Value>(&line).unwrap());
+        }
+        assert_eq!(replies[0]["ok"], true, "{}", replies[0]);
+        assert_eq!(replies[0]["result"]["desktop_grant"], true);
+        assert!(replies[1]["reply"]["result"].is_object(), "{}", replies[1]);
+        for refusal in &replies[2..] {
+            assert_eq!(refusal["reply"]["result"]["isError"], true, "{refusal}");
+            assert!(refusal.to_string().contains("was not granted"), "{refusal}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_desktop_grant_cannot_widen_the_daemon_policy() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = directory.path().join("policy.yaml");
+    std::fs::write(&policy, "allow:\n  tools: [get_config]\n").unwrap();
+    let driver =
+        CliDriver::with_daemon_env(&[("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())]);
+    let surface = Surface::Live(lanes::LiveGrant {
+        desktop: true,
+        ..Default::default()
+    });
+    let mut client = Client::connect(driver.daemon_socket().unwrap(), surface)
+        .await
+        .unwrap();
+    lanes::send(&mut client.writer, &request(1, "initialize"))
+        .await
+        .unwrap();
+    assert!(reply(&mut client, 1).await["result"].is_object());
+    let mut command = request(2, "tools/call");
+    command["params"] = json!({"name":"get_desktop_state","arguments":{}});
+    lanes::send(&mut client.writer, &command).await.unwrap();
+    let receipt = reply(&mut client, 2).await.to_string().to_lowercase();
+    assert!(receipt.contains("denied"), "{receipt}");
 }
 
 #[tokio::test]
@@ -63,6 +176,8 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
             {"kind":"live","foreground":false,"image":{"format":"gif"}}}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"live","foreground":false,"allow_foreground":"true"}}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"live","foreground":false,"desktop":"true"}}}),
     ] {
         let mut stream = LocalIpcStream::connect(path, ConnectPolicy::REQUEST)
             .await

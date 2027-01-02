@@ -1,7 +1,7 @@
 # Native runtime cancellation proof preparation
 
 `production_cancel_proof.py` prepares a bounded cancellation test through two
-independent `cua-driver mcp --direct` processes. Its local tests use synthetic
+independent `cua-driver mcp --direct --desktop` processes. Its local tests use synthetic
 telemetry and mocked processes. An optional recovery phase starts a new direct
 runtime after cancellation. **Native cancellation and recovery remain unproven.**
 
@@ -127,7 +127,7 @@ evidence of observed interrupted state, not saved-document or rollback proof.
 The runner does not issue a document save or infer which on-disk file holds
 unsaved changes.
 
-Recovery creates a third action runtime through `mcp --direct`, records its
+Recovery creates a third action runtime through `mcp --direct --desktop`, records its
 distinct process ID, and uses a new session name. The killed runtime remains
 poisoned and reaped. The new process loads the unrestricted startup profile
 and inherited managed/user policy through the existing normal runtime path;

@@ -169,7 +169,8 @@ resources:
   only the list of clipboard formats. Image and file writes also need the
   source file in `files.read`.
 - `desktop.display: true` allows full-display capture and screen-coordinate
-  input. Keep it `false` unless needed.
+  input. Keep it `false` unless needed. A packed `cua-driver mcp` client also
+  needs [`--desktop`](/cua-driver/concepts/how-cua-driver-works#packed-mcp-and-live-sessions).
 - `expires_after` and `idle_timeout` are optional, but required in `bounded`.
 - Version 1 and 2 manifests still load; their `ask.tools` entries are denied.
 

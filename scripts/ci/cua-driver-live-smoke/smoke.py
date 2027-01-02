@@ -18,10 +18,10 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
     element tokens valid,
   * with --check-live, the live stdio host (`cua-driver mcp --pid`) serves only `computer`, can publish a
     preview, interrupt a batch, revoke access and hover with the
-    appropriate pointer. Bare `cua-driver mcp` switches `computer` between
+    appropriate pointer. `cua-driver mcp --desktop` switches `computer` between
     two more fixtures with `apps`; a view of one never acts on the other,
     and the individual recording controls on that connection capture
-    `computer`'s clicks.
+    `computer`'s clicks. Without `--desktop`, `start_recording` is refused.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -64,9 +64,9 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, desktop=False):
-        if desktop:
-            command = ["mcp"]
+    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, packed=None):
+        if packed is not None:
+            command = ["mcp", *packed]
         elif live_pid is None:
             command = ["mcp", "--legacy-mcp", "--socket", socket]
         else:
@@ -554,16 +554,35 @@ def live_host_check(smoke):
         live.close()
 
 
-def tool_text(live, name, args):
+def tool_text(live, name, args, *, refusal=None):
     message = live.request("tools/call", {"name": name, "arguments": args})
     reply = Call(name, args, message)
-    if reply.is_error:
-        raise RuntimeError(f"{name} failed: {reply.text[:300].replace(chr(10), ' ')}")
+    if reply.is_error != bool(refusal) or (refusal and refusal not in reply.text):
+        raise RuntimeError(f"unexpected {name} reply: {reply.text[:300].replace(chr(10), ' ')}")
     return reply.text
 
 
+def desktop_grant_check(smoke):
+    """Bare `cua-driver mcp` may not record the display."""
+    check = "desktop surface: start_recording is refused without --desktop"
+    bare = None
+    try:
+        recording = (smoke.out / "refused-recording").resolve()
+        bare = smoke.open_session(packed=[])
+        refusal = tool_text(bare, "start_recording", {"output_dir": str(recording)},
+                            refusal="by starting `cua-driver mcp` with --desktop")
+        if recording.exists():
+            raise RuntimeError("the refused recording left files")
+        smoke.record(check, "pass", refusal[:300])
+    except Exception as error:  # noqa: BLE001 - report a failed row
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        if bare is not None:
+            bare.close()
+
+
 def live_desktop_check(smoke, log):
-    """Switch `computer` between two fresh fixtures on the desktop surface of bare `cua-driver mcp`."""
+    """Switch `computer` between two fresh fixtures on the desktop surface of `cua-driver mcp --desktop`."""
     check = "desktop surface: apps switch, view isolation and recording"
     fixtures = [start_fixture(log), start_fixture(log)]
     desktop = None
@@ -584,7 +603,7 @@ def live_desktop_check(smoke, log):
         before = counts()
         if None in before:
             raise RuntimeError(f"fixture counts never appeared: {before}")
-        desktop = smoke.open_session(desktop=True)
+        desktop = smoke.open_session(packed=["--desktop"])
         tools = [tool["name"] for tool in desktop.request("tools/list", {})["result"]["tools"]]
         if sorted(tools) != ["apps", "browser", "computer"]:
             raise RuntimeError(f"the desktop surface lists {tools}")
@@ -609,7 +628,8 @@ def live_desktop_check(smoke, log):
             raise RuntimeError(f"a view of A dispatched input after the switch: {refused}")
         recording = (smoke.out / "desktop-recording").resolve()
         # The packed host forwards individual registry calls without listing
-        # them. Keep the recording and computer actions on the same connection.
+        # them. Recording needs the host's --desktop. Keep the recording and
+        # computer actions on the same connection.
         tool_text(desktop, "start_recording", {"output_dir": str(recording)})
         view = computer(desktop, {"window": wb})
         plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": f"Count: {before[1] + 1}"}]}
@@ -1096,9 +1116,9 @@ def main():
     daemon = start_daemon(driver, socket, env, daemon_log)
     fixture = None
 
-    def open_session(*, live_pid=None, foreground=False, desktop=False):
+    def open_session(*, live_pid=None, foreground=False, packed=None):
         mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, foreground=foreground,
-                  desktop=desktop)
+                  packed=packed)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()
@@ -1124,6 +1144,7 @@ def main():
             live_host_check(smoke)
             live_hover_check(smoke, foreground=False)
             live_hover_check(smoke, foreground=True)
+            desktop_grant_check(smoke)
             # Last, with its own two fixtures: closing them repaints the others.
             live_desktop_check(smoke, fixture_log)
     except Exception as error:  # noqa: BLE001 - every error becomes a failed row

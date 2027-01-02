@@ -99,6 +99,7 @@ cua-driver mcp [OPTIONS]
 | <span id="cua-driver-mcp--legacy-mcp"></span>`--legacy-mcp` | boolean | `false` | List the full registry, including the individual browser tools. |
 | <span id="cua-driver-mcp--foreground"></span>`--foreground` | boolean | `false` | Allow explicit app focus, foreground input and screen crops, in a runtime this process owns. Default delivery is background. |
 | <span id="cua-driver-mcp--allow-foreground"></span>`--allow-foreground` | boolean | `false` | Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background. |
+| <span id="cua-driver-mcp--desktop"></span>`--desktop` | boolean | `false` | Let the client use whole-display tools by name, such as get_desktop_state and start_recording. Add --foreground to also allow desktop input. |
 | <span id="cua-driver-mcp--embedded"></span>`--embedded` | boolean | `false` | Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1. |
 | <span id="cua-driver-mcp--no-overlay"></span>`--no-overlay` | boolean | `false` | Disable the agent cursor overlay for this runtime. |
 

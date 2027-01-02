@@ -560,7 +560,7 @@ pub struct McpOptions {
     #[arg(
         long,
         value_parser = value_parser!(u32).range(1..=i32::MAX as i64),
-        conflicts_with_all = ["socket", "text_only", "legacy_mcp", "embedded", "grants", "allow_foreground"],
+        conflicts_with_all = ["socket", "text_only", "legacy_mcp", "embedded", "grants", "allow_foreground", "desktop"],
     )]
     pub pid: Option<u32>,
     /// Earlier spelling of the packed surface in a runtime this process owns.
@@ -574,6 +574,11 @@ pub struct McpOptions {
     /// forward. Computer input stays in the background.
     #[arg(long, conflicts_with_all = ["text_only", "legacy_mcp", "embedded"])]
     pub allow_foreground: bool,
+    /// Let the client use whole-display tools by name, such as
+    /// get_desktop_state and start_recording. Add --foreground to also allow
+    /// desktop input.
+    #[arg(long, conflicts_with_all = ["text_only", "legacy_mcp", "embedded"])]
+    pub desktop: bool,
     /// Default screenshot format for computer and browser. Overrides
     /// image.format for this connection.
     #[arg(
@@ -610,6 +615,7 @@ impl McpOptions {
             pid: self.pid,
             foreground: self.foreground,
             allow_foreground: self.allow_foreground,
+            desktop: self.desktop,
             image: ImageDefaults {
                 format: self.image_format,
                 quality: self.image_quality,

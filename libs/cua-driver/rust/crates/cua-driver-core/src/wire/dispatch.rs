@@ -191,6 +191,9 @@ impl<B: Os> Session<B> {
             );
         }
         crate::action_target::normalize_action_target(name, &mut args)?;
+        if let Some(grant) = crate::desktop_state::Dispatch::desktop_grant() {
+            grant.admit_scope(name, crate::screen_lock::scope_for_args(&args))?;
+        }
         crate::action_target::enforce_delivery_target(name, &args)?;
         let operation = d.operations.get(name).copied();
         // Target resolution can enumerate OS windows. Reject protected destinations first.

@@ -32,6 +32,8 @@ usernames, paths, and process IDs: sanitize it before sharing.
 | `screenshot_context_missing` | A window-relative pixel action came before a screenshot read of that window in the same session. Call `get_window_state` (with its screenshot) first, using the same `session` label for one-shot CLI calls. |
 | `invalid_arguments` (`unknown argument element_index`) | Action tools take `element_token` only; read it from the latest `get_window_state` row. |
 | `desktop_scope_disabled` | Pass a window target for window pixels. For coordinates from `get_desktop_state`, use `target: {kind: "desktop", display_id}` with the same display ID as the screenshot. The default is `"primary"`. |
+| `permission_denied` with reason `desktop_not_granted` or `foreground_not_granted` | A packed `cua-driver mcp` client called a whole-display tool. Add `--desktop` to the server's arguments in your MCP configuration, and `--foreground` too for desktop input. Earlier releases did not check this. |
+| `invalid daemon protocol or grant` after adding `--desktop`, or `The running daemon is older than this client` | The daemon started before an update and cannot check the option. Run `cua-driver stop` and reconnect. |
 | `display_not_found` | Call `get_desktop_state(metadata_only="display")` again. Choose a powered monitor from `monitors` and take a new screenshot with its current `display_id`. |
 
 ## Extra copies of CuaDriver.app

@@ -4,6 +4,8 @@
 //! A rule is evaluated in its original document. In particular the allow
 //! list of a session cannot fill a hole in the driver's allow list.
 mod admission;
+mod desktop_grant;
+pub use desktop_grant::DesktopGrant;
 mod excluded_apps;
 pub use excluded_apps::ExcludedAppsPolicy;
 pub(crate) use excluded_apps::{excluded_target, Exclusions};

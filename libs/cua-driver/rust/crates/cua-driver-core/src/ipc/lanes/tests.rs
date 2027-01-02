@@ -347,6 +347,130 @@ async fn a_byte_relay_can_read_the_ack_without_a_second_wakeup() {
     assert_eq!(ack.result.unwrap()["session"], "relay");
 }
 
+#[test]
+fn a_daemon_from_before_the_desktop_grant_refuses_it() {
+    /// The grant as released before `desktop`.
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldGrant {
+        pid: Option<u32>,
+        foreground: bool,
+        allow_foreground: bool,
+        image: ImageDefaults,
+    }
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    #[allow(dead_code)]
+    enum OldSurface {
+        Live(OldGrant),
+    }
+    let sent = |desktop| {
+        json!(Surface::Live(LiveGrant {
+            desktop,
+            ..Default::default()
+        }))
+    };
+    serde_json::from_value::<OldSurface>(sent(false)).unwrap();
+    let refusal = serde_json::from_value::<OldSurface>(sent(true)).unwrap_err();
+    assert!(refusal.to_string().contains("desktop"), "{refusal}");
+    // An earlier client sends no field, which grants nothing.
+    let Surface::Live(grant) = serde_json::from_value(sent(false)).unwrap() else {
+        panic!("expected a live surface")
+    };
+    assert_eq!(grant.display(), DesktopGrant::default());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_desktop_grant_says_how_to_replace_an_older_daemon() {
+    for desktop in [true, false] {
+        let (mut server, client) = tokio::net::UnixStream::pair().unwrap();
+        send(
+            &mut server,
+            &json!({"ok":false,"error":"invalid daemon protocol or grant"}),
+        )
+        .await
+        .unwrap();
+        let surface = Surface::Live(LiveGrant {
+            desktop,
+            ..Default::default()
+        });
+        let Err(error) = Client::open(LocalIpcStream(client), surface).await else {
+            panic!("the daemon refused the session")
+        };
+        let error = error.to_string();
+        assert!(error.contains("invalid daemon protocol"), "{error}");
+        assert_eq!(error.contains("cua-driver stop"), desktop, "{error}");
+    }
+}
+
+#[test]
+fn a_narrowed_live_session_needs_a_daemon_that_enforces_the_grant() {
+    let live = |desktop, foreground| {
+        Surface::Live(LiveGrant {
+            desktop,
+            foreground,
+            ..Default::default()
+        })
+    };
+    let older = json!({"session_begin":true,"version":VERSION});
+    let claims = |value: Value| json!({"session_begin":true,"desktop_grant":value});
+    for (desktop, foreground) in [(false, false), (false, true), (true, false)] {
+        let surface = live(desktop, foreground);
+        for ack in [&older, &claims(json!(false)), &claims(json!("true"))] {
+            let error = require_desktop_grant(surface, ack).unwrap_err().to_string();
+            assert!(error.contains("cua-driver stop"), "{error}");
+        }
+        require_desktop_grant(surface, &claims(json!(true))).unwrap();
+    }
+    // A full grant leaves nothing to enforce. The others never had one.
+    for surface in [
+        live(true, true),
+        Surface::Cli,
+        Surface::Tools { text_only: false },
+    ] {
+        require_desktop_grant(surface, &older).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_client_refuses_an_older_daemon_before_sending_a_command() {
+    for enforces in [false, true] {
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let (read, mut write) = server.into_split();
+        let frames = FrameWriter::new().unwrap();
+        let session = WindowSessionId("grant".into());
+        if enforces {
+            acknowledge(&mut write, &session, &frames).await.unwrap();
+        } else {
+            // The acknowledgement as released before `desktop_grant`.
+            let ack = json!({
+                "session_begin":true, "version":VERSION, "session":session, "mapping":"scm_rights"
+            });
+            let ack = line(&DaemonResponse::ok(ack), MAX_COMMAND).unwrap();
+            os::send(write.as_ref(), &frames.handle, &ack)
+                .await
+                .unwrap();
+        }
+        let surface = Surface::Live(LiveGrant::default());
+        let opened = Client::open(LocalIpcStream(client), surface).await;
+        assert_eq!(opened.is_ok(), enforces);
+        if let Err(error) = &opened {
+            let error = error.to_string();
+            assert!(error.contains("older than this client"), "{error}");
+        }
+        drop(opened);
+        // The daemon saw the handshake and then only the end of the stream.
+        let mut commands = Lines::new(BufReader::new(read), MAX_COMMAND);
+        let hello = commands.next().await.unwrap().unwrap();
+        let hello: Value = serde_json::from_slice(&hello).unwrap();
+        assert_eq!(hello["method"], "session_begin");
+        assert!(commands.next().await.unwrap().is_none());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_client_refuses_any_other_acknowledgement() {

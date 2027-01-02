@@ -166,6 +166,7 @@ class CuaRecorder:
     def __init__(self, binary: Path, socket: str, env: dict[str, str]) -> None:
         self.binary, self.socket, self.env = binary, socket, env
         self.client: McpStdioClient | None = None
+        self.mcp_flags: list[str] | None = None  # probed on the first connect
         self.broken = False  # the client failed a call: replace it before the next one
         self.active_dir: Path | None = None
         self.last_video: Path | None = None
@@ -176,11 +177,29 @@ class CuaRecorder:
             failed, self.client = self.client, None
             failed.close()
         if self.client is None:
+            if self.mcp_flags is None:
+                self.mcp_flags = self._desktop_flag()
             self.client = McpStdioClient(
-                [str(self.binary), "mcp", "--socket", self.socket], self.env
+                [str(self.binary), "mcp", *self.mcp_flags, "--socket", self.socket], self.env
             )
             self.broken = False
         return self.client
+
+    def _desktop_flag(self) -> list[str]:
+        """Recording covers the whole display, which newer drivers serve only with --desktop."""
+        try:
+            usage = subprocess.run(
+                [str(self.binary), "mcp", "--help"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=self.env,
+                timeout=30,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return ["--desktop"] if "--desktop" in usage else []
 
     def start(self, out_dir: Path) -> bool:
         try:

@@ -26,6 +26,7 @@ use cua_driver_core::{
     },
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
+    restrictions::DesktopGrant,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read};
@@ -54,6 +55,9 @@ pub struct Desktop {
     // Some for the full registry. Packed sessions are the only ones
     // that expose the live actor, preview and selection tools.
     registry: Option<Registry>,
+    // What a packed client may do with the whole display through the
+    // registry tools it calls by name. Core checks it.
+    display: DesktopGrant,
 }
 
 enum Call {
@@ -64,13 +68,13 @@ enum Call {
 }
 
 impl Desktop {
-    pub async fn load(sdk: Arc<cua_driver_sdk::CuaDriver>) -> Result<Self> {
+    pub async fn load(sdk: Arc<cua_driver_sdk::CuaDriver>, display: DesktopGrant) -> Result<Self> {
         let direct = DirectTransport::open(sdk).await?;
-        Ok(Self::from_direct(direct))
+        Ok(Self::from_direct(direct, display))
     }
 
-    pub fn from_adapter(sdk: Arc<SdkAdapter>) -> Self {
-        Self::from_direct(DirectTransport::from_adapter(sdk))
+    pub fn from_adapter(sdk: Arc<SdkAdapter>, display: DesktopGrant) -> Self {
+        Self::from_direct(DirectTransport::from_adapter(sdk), display)
     }
 
     pub fn registry(sdk: Arc<SdkAdapter>, registry: Registry) -> Self {
@@ -78,10 +82,11 @@ impl Desktop {
             direct: Arc::new(DirectTransport::from_adapter(sdk)),
             registry: Some(registry),
             browser: None,
+            display: DesktopGrant::default(),
         }
     }
 
-    fn from_direct(direct: DirectTransport) -> Self {
+    fn from_direct(direct: DirectTransport, display: DesktopGrant) -> Self {
         // The policy-filtered legacy inventory gates every packed tool.
         let listed = direct.sdk.inventory();
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
@@ -95,6 +100,7 @@ impl Desktop {
             direct: Arc::new(direct),
             browser,
             registry: None,
+            display,
         }
     }
 
@@ -135,12 +141,12 @@ impl Desktop {
         // synchronous work before yielding, and their deep call stacks
         // must not include the entire live actor and connection dispatcher.
         let direct = self.direct.clone();
-        let registry = self.registry;
+        let (registry, display) = (self.registry, self.display);
         let task = tokio::spawn(async move {
             let call = async {
                 match registry {
                     Some(registry) => direct.daemon_call(request, registry).await,
-                    None => direct.call(request, false).await,
+                    None => display.scope(direct.call(request, false)).await,
                 }
             };
             if screenshot {

@@ -69,7 +69,8 @@ class DirectMCP(MCP):
         # Direct MCP reads the immutable authorization configuration from
         # profile_environment. Permission CLI flags are serve-only and cause
         # MCP to exit before initialize, even when their environment agrees.
-        command = [str(driver), 'mcp', '--direct']
+        # The proofs read and record the whole display by name.
+        command = [str(driver), 'mcp', '--direct', '--desktop']
         try:
             self.process = subprocess.Popen(
                 command, env=env,

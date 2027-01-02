@@ -76,7 +76,19 @@ export CUA_E2E_RECORDINGS_ROOT="${RECORDING_ROOT}"
 # presentation latency rows) write them under this directory.
 export CUA_E2E_ARTIFACT_DIR="${ARTIFACT_DIR}"
 export CUA_TEST_WORKSPACE_ROOT="${RUST_ROOT}"
-export CUA_TEST_DRIVER_BIN="${RUST_ROOT}/target/release/cua-driver"
+# Cargo resolves a relative target directory from its working directory.
+# Export the absolute override so fixture builds and restored test bundles
+# use the same directory even when they run elsewhere.
+if [[ "${CARGO_TARGET_DIR+x}" == x ]]; then
+  if [[ -z "${CARGO_TARGET_DIR}" ]]; then
+    echo "CARGO_TARGET_DIR must not be empty" >&2
+    exit 2
+  fi
+  if [[ "${CARGO_TARGET_DIR}" != /* ]]; then
+    export CARGO_TARGET_DIR="${RUST_ROOT}/${CARGO_TARGET_DIR}"
+  fi
+fi
+export CUA_TEST_DRIVER_BIN="${CARGO_TARGET_DIR:-${RUST_ROOT}/target}/release/cua-driver"
 export CUA_TEST_APPS_ROOT="${RUST_ROOT}/test-apps"
 export CUA_TEST_REQUIRE_FIXTURES=1
 export CUA_TEST_DRIVER_STDERR=1

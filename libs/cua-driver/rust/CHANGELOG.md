@@ -1,5 +1,87 @@
 # Changelog
 
+## [0.92.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.91.1...cua-driver-rs-v0.92.0) (2027-01-02)
+
+
+### Features
+
+* **cua-driver:** add staged window-frame handoff and metadata-first occlusion check ([#11965](https://github.com/trycua/cua/issues/11965)) ([c3badda](https://github.com/trycua/cua/commit/c3badda6e749639d45e7b9821c5ac7f3ee61f870))
+* **cua-driver:** flatten permissioning into 2-layer daemon and optional UI SDK ([#11928](https://github.com/trycua/cua/issues/11928)) ([0e5ca9c](https://github.com/trycua/cua/commit/0e5ca9c1ffd2bc61f451a33e93d7eb32f0c2553f))
+* **cua-driver:** show what the agent does on a dark satin cursor ([#11663](https://github.com/trycua/cua/issues/11663)) ([20ac79d](https://github.com/trycua/cua/commit/20ac79dc7c832fbacb397d02ca45ca25022778f2))
+
+
+### Bug Fixes
+
+* **cua-driver-core:** compute screenshot_frame width from rounded edges ([#11731](https://github.com/trycua/cua/issues/11731)) ([7d841d6](https://github.com/trycua/cua/commit/7d841d6d77fd29e86b03c0f65114e67b0443448f))
+* **cua-driver-core:** keep a zoomed recording at its real speed ([#11858](https://github.com/trycua/cua/issues/11858)) ([68dd32d](https://github.com/trycua/cua/commit/68dd32de8ee486d2bef36ecbed5927e98523f672))
+* **cua-driver-core:** parse automation id only from trailing attribute block ([#11721](https://github.com/trycua/cua/issues/11721)) ([5276534](https://github.com/trycua/cua/commit/5276534b6ca75558da3ff0841af5c90228f962a6))
+* **cua-driver-core:** prevent division-by-zero panic in DragPath::pause on 64-bit systems ([#11712](https://github.com/trycua/cua/issues/11712)) ([228640c](https://github.com/trycua/cua/commit/228640cd88427656faa98d470ee879ab74cea4f8))
+* **cua-driver-core:** prevent skip_label from producing "+10.0 s" ([#11748](https://github.com/trycua/cua/issues/11748)) ([1d66715](https://github.com/trycua/cua/commit/1d66715bc04d12d43e541844b3dd4ac790ec8ea4))
+* **cua-driver-core:** redact multi-line secrets whatever their line breaks ([#11886](https://github.com/trycua/cua/issues/11886)) ([f996157](https://github.com/trycua/cua/commit/f996157e98d7dfcd4d849b09c10c4fa7b7d51bf1))
+* **cua-driver-core:** redact secrets sent as numbers or echoed in quotes ([#11819](https://github.com/trycua/cua/issues/11819)) ([73f64ca](https://github.com/trycua/cua/commit/73f64ca27c5463b7d226269e295ec78b6cd67d19))
+* **cua-driver-core:** refuse modifiers and launch lists that cannot be read ([#11786](https://github.com/trycua/cua/issues/11786)) ([ced581e](https://github.com/trycua/cua/commit/ced581efa181efbe45a22352908bfdd3d6f5d3e3))
+* **cua-driver-core:** report moved rows instead of "no change" in since reads ([#11778](https://github.com/trycua/cua/issues/11778)) ([ca6d5d7](https://github.com/trycua/cua/commit/ca6d5d7f3c74fec6262809a7b4f9e31d5fae5a25))
+* **cua-driver-core:** split Windows launch paths whose arguments contain '!' ([#11750](https://github.com/trycua/cua/issues/11750)) ([f66d37a](https://github.com/trycua/cua/commit/f66d37a22a281b0983a810f743167bf89c6bb437))
+* **cua-driver-core:** stop confirming a different large number on read-back ([#11755](https://github.com/trycua/cua/issues/11755)) ([ca2e841](https://github.com/trycua/cua/commit/ca2e8415f00bd582c0574470f3276a1054f61817))
+* **cua-driver:** apply policy rules to arguments sent as null ([#11897](https://github.com/trycua/cua/issues/11897)) ([d5a8f85](https://github.com/trycua/cua/commit/d5a8f858e5e0c13a8f22c75f75356d1acbc42885))
+* **cua-driver:** carry visible element indices structurally through query filtering ([#11694](https://github.com/trycua/cua/issues/11694)) ([b65b1ca](https://github.com/trycua/cua/commit/b65b1ca80b9f821edd5642941a0e174d070b535e))
+* **cua-driver:** confirm typed text on macOS only when a new copy shows ([#11801](https://github.com/trycua/cua/issues/11801)) ([5d79a22](https://github.com/trycua/cua/commit/5d79a22083584669fb08b9020c125d6b90c6eff3))
+* **cua-driver:** do not panic on Linux app names in non-Latin scripts ([#11762](https://github.com/trycua/cua/issues/11762)) ([662a8f5](https://github.com/trycua/cua/commit/662a8f525a67f197a8f7182234b8a8611514446e))
+* **cua-driver:** escape file names in Linux clipboard file links ([#11822](https://github.com/trycua/cua/issues/11822)) ([25d6598](https://github.com/trycua/cua/commit/25d65980858dce34f860c4e52e582228384175a5))
+* **cua-driver:** fail a call that could not save its screenshot ([#11861](https://github.com/trycua/cua/issues/11861)) ([b9017d4](https://github.com/trycua/cua/commit/b9017d44963e757ac6fb09e70017488c49801110))
+* **cua-driver:** filter Linux kernel threads from proc_fs::list_processes ([#11727](https://github.com/trycua/cua/issues/11727)) ([7cee748](https://github.com/trycua/cua/commit/7cee7483ebbc66c9628756cb4222b7b119c6cb84))
+* **cua-driver:** find expected text on any line of a multi-line element ([#11756](https://github.com/trycua/cua/issues/11756)) ([b114695](https://github.com/trycua/cua/commit/b1146959c9007874149ab05a6d89ae0298f54e05))
+* **cua-driver:** isolate macOS panel-service prewarm slot from foreground lookups ([#11952](https://github.com/trycua/cua/issues/11952)) ([1a11229](https://github.com/trycua/cua/commit/1a11229a4dff6a906de8de95e401246d8ad747c9))
+* **cua-driver:** keep agents connected after a Linux update ([#11831](https://github.com/trycua/cua/issues/11831)) ([492f203](https://github.com/trycua/cua/commit/492f203d59345dc517a56eb78d252be38dfa5c58))
+* **cua-driver:** keep one session across unnamed CLI calls in a terminal ([#12007](https://github.com/trycua/cua/issues/12007)) ([a42d0c0](https://github.com/trycua/cua/commit/a42d0c0bde29c36dc3bcd29c82cfb832b221d1de))
+* **cua-driver:** keep skill links the user made on uninstall and update ([#11839](https://github.com/trycua/cua/issues/11839)) ([69cf93b](https://github.com/trycua/cua/commit/69cf93b71e5f3ded3513a7981cf9affcf1ccbff1))
+* **cua-driver:** keep skills and telemetry out of the working directory ([#11879](https://github.com/trycua/cua/issues/11879)) ([e5414f2](https://github.com/trycua/cua/commit/e5414f23e451596c2fe4e61327ef32ac276df6f5))
+* **cua-driver:** keep telemetry off when its saved setting cannot be read ([#11890](https://github.com/trycua/cua/issues/11890)) ([9bdf188](https://github.com/trycua/cua/commit/9bdf188c0b795f649b8013ebfa2a63b5b9ab616e))
+* **cua-driver:** keep the MCP session open after a long request ([#11797](https://github.com/trycua/cua/issues/11797)) ([82b781b](https://github.com/trycua/cua/commit/82b781bfa1f52d5e54532eb507781246a6174e0f))
+* **cua-driver:** press Return once for a Windows line ending on macOS ([#11782](https://github.com/trycua/cua/issues/11782)) ([e088a5a](https://github.com/trycua/cua/commit/e088a5aef58e2f8a073cb83fbd1d7ce902f92793))
+* **cua-driver:** prevent zoom merging clicks that are far apart on screen ([#11683](https://github.com/trycua/cua/issues/11683)) ([d01eb15](https://github.com/trycua/cua/commit/d01eb15cf012b520b394f7fe765dd2c953995e86))
+* **cua-driver:** put a path Explorer can paste on the Windows clipboard ([#11791](https://github.com/trycua/cua/issues/11791)) ([aa58372](https://github.com/trycua/cua/commit/aa58372fb07f78c53b345506a7303fb42b85c4c7))
+* **cua-driver:** quote the driver's path in mcp-config setup commands ([#11864](https://github.com/trycua/cua/issues/11864)) ([6043331](https://github.com/trycua/cua/commit/60433310c1121dcfb05401c7ee73b61341fad201))
+* **cua-driver:** reach a menu item named like the menu that holds it ([#11848](https://github.com/trycua/cua/issues/11848)) ([22f2a28](https://github.com/trycua/cua/commit/22f2a28785becedea402823c198f5513c1afc886))
+* **cua-driver:** read the release channel from the installers' package home ([#11854](https://github.com/trycua/cua/issues/11854)) ([ad8d12a](https://github.com/trycua/cua/commit/ad8d12a9dc327cdbd51deb2cb3ea25b2b2236071))
+* **cua-driver:** record to the folder named in recording start ([#11842](https://github.com/trycua/cua/issues/11842)) ([dfd4f4d](https://github.com/trycua/cua/commit/dfd4f4d2567b716ebdc14042e8df29a954a0d95f))
+* **cua-driver:** redact overlapping secrets completely in recordings ([#11764](https://github.com/trycua/cua/issues/11764)) ([6c77126](https://github.com/trycua/cua/commit/6c7712667d4a8ba5f3e36046c26cfa5fab4bc72e))
+* **cua-driver:** refuse a bad screenshot size cap and reset it to the default ([#11870](https://github.com/trycua/cua/issues/11870)) ([3ac58f4](https://github.com/trycua/cua/commit/3ac58f4e83aa6839830fbd0270e364028304b007))
+* **cua-driver:** refuse a manifest resource rule the driver cannot read ([#11876](https://github.com/trycua/cua/issues/11876)) ([c655394](https://github.com/trycua/cua/commit/c65539453a55aa3bb66efed97f510192e2ce0600))
+* **cua-driver:** refuse background clicks on parts a helper process draws ([#12008](https://github.com/trycua/cua/issues/12008)) ([06ee00d](https://github.com/trycua/cua/commit/06ee00d45df03fcc18dda81e2e5b32cb98e1dc7b))
+* **cua-driver:** refuse piped call arguments that are not valid JSON ([#11835](https://github.com/trycua/cua/issues/11835)) ([f4bd230](https://github.com/trycua/cua/commit/f4bd23046ceffadde04a4fee0a83d4d61552ce88))
+* **cua-driver:** refuse tar entries that escape the skill-pack directory ([#11942](https://github.com/trycua/cua/issues/11942)) ([dff637a](https://github.com/trycua/cua/commit/dff637aa721ff37a4cab7f7fde8832d8f139bd78))
+* **cua-driver:** refuse to record over an earlier recording ([#11893](https://github.com/trycua/cua/issues/11893)) ([309f5be](https://github.com/trycua/cua/commit/309f5bedc0ea3c2cf67e47de7c0ef0815443fc36))
+* **cua-driver:** refuse to render a recording over its own video ([#11885](https://github.com/trycua/cua/issues/11885)) ([138d49a](https://github.com/trycua/cua/commit/138d49aa143dddb4bd3dd149f8a4706dbcb42be1))
+* **cua-driver:** refuse unknown modifier keys instead of dropping them ([#11827](https://github.com/trycua/cua/issues/11827)) ([84d39f4](https://github.com/trycua/cua/commit/84d39f46a70e49f9465550350825700f343acb7a)), closes [#9292](https://github.com/trycua/cua/issues/9292)
+* **cua-driver:** refuse untypable control characters in X11 type_text ([#11761](https://github.com/trycua/cua/issues/11761)) ([f02af77](https://github.com/trycua/cua/commit/f02af775353d1f7be59f740f2a0c59a5fe6fe9df))
+* **cua-driver:** register Windows autostart when the install path has a space ([#11790](https://github.com/trycua/cua/issues/11790)) ([6462a4e](https://github.com/trycua/cua/commit/6462a4ef12c6ae2be6e0b17277547a91973df6b6))
+* **cua-driver:** report smart punctuation in macOS type_text without waiting 2 s ([#11973](https://github.com/trycua/cua/issues/11973)) ([36f560c](https://github.com/trycua/cua/commit/36f560c3e22d10a83bdbd7638004e126a13a300e))
+* **cua-driver:** reuse request-scoped macOS panel prewarm and report source ([#12015](https://github.com/trycua/cua/issues/12015)) ([bbe0600](https://github.com/trycua/cua/commit/bbe06006128bcb968235cf4b31374a3ec6f09a70))
+* **cua-driver:** scroll Windows elements by lines when asked for lines ([#11805](https://github.com/trycua/cua/issues/11805)) ([d84e7f4](https://github.com/trycua/cua/commit/d84e7f40ebd134e6894abcca61f4c0e7b4c07b75))
+* **cua-driver:** scrub inherited desktop identity env vars for Linux isolated browser launches ([#11704](https://github.com/trycua/cua/issues/11704)) ([32c68a8](https://github.com/trycua/cua/commit/32c68a8e7f2a028dc54b841e10743a04cef48759))
+* **cua-driver:** send Enter to Linux terminals as a carriage return ([#11815](https://github.com/trycua/cua/issues/11815)) ([862de9a](https://github.com/trycua/cua/commit/862de9a659f1384420a9082973b907617bc657c2))
+* **cua-driver:** stamp macOS clicks with a real event time ([#12000](https://github.com/trycua/cua/issues/12000)) ([fcc9934](https://github.com/trycua/cua/commit/fcc9934ee05af744d6e37975466c33a17f3a8219))
+* **cua-driver:** try every address a VNC server name resolves to ([#11758](https://github.com/trycua/cua/issues/11758)) ([99418cb](https://github.com/trycua/cua/commit/99418cb573689c5c325d0144c78025803c7e0ced))
+* **cua-driver:** use single-pass scanner in Redactions::scrub_str ([#11709](https://github.com/trycua/cua/issues/11709)) ([b6c8a6c](https://github.com/trycua/cua/commit/b6c8a6c65943aa4025991665c3d05f531a5f0dd5))
+* **cua-driver:** validate webkit_inspector_port before casting to u16 ([#11699](https://github.com/trycua/cua/issues/11699)) ([0ae541d](https://github.com/trycua/cua/commit/0ae541d540a34fac9f6563002e774b49780d2704))
+* **cua-driver:** verify skill symlink target before removing it on uninstall ([#11910](https://github.com/trycua/cua/issues/11910)) ([3b57fc4](https://github.com/trycua/cua/commit/3b57fc458419640971d7d6f41ae3b2fe3956e139))
+* **cua-driver:** wait until a macOS window can take a foreground click ([#12006](https://github.com/trycua/cua/issues/12006)) ([99ad30c](https://github.com/trycua/cua/commit/99ad30ccb293d96e99bffbbd8fc710d3ee1ad3e2))
+* **cursor-overlay:** keep drawing when the idle-hide time is too long for a timer ([#11751](https://github.com/trycua/cua/issues/11751)) ([09e6c7e](https://github.com/trycua/cua/commit/09e6c7ec95492deadf891b948bed6e7d78b2dcd1))
+* **drag_path:** redistribute steps after slop lead instead of dropping them ([#11737](https://github.com/trycua/cua/issues/11737)) ([11546f8](https://github.com/trycua/cua/commit/11546f8a2e1692338daf9109f34a062580054adc))
+* **platform-linux:** unminimize X11 windows and report restored state in bring_to_front ([#11926](https://github.com/trycua/cua/issues/11926)) ([cb542b2](https://github.com/trycua/cua/commit/cb542b2dd0985a8c84402949522ef08e9f5cd4cc))
+
+
+### Performance Improvements
+
+* **cua-driver:** eliminate redundant WindowServer scans and bound macOS background input checks ([#11701](https://github.com/trycua/cua/issues/11701)) ([238787e](https://github.com/trycua/cua/commit/238787e82b2e2293a1ff8380acf8aa8f5d2d5746))
+
+
+### Reverts
+
+* **cua-driver:** restore classic blue cursor overlay ([#11663](https://github.com/trycua/cua/issues/11663)) ([#11689](https://github.com/trycua/cua/issues/11689)) ([27ed56a](https://github.com/trycua/cua/commit/27ed56aef0476420bf1a99fbe6847dc1608fa18a))
+* **cua-driver:** revert the 2-layer permissioning change ([#11928](https://github.com/trycua/cua/issues/11928)) ([#11996](https://github.com/trycua/cua/issues/11996)) ([cee408b](https://github.com/trycua/cua/commit/cee408ba6de55ea7a330f8a38b4bb33f1732656b))
+
 ## [0.91.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.91.0...cua-driver-rs-v0.91.1) (2026-12-31)
 
 

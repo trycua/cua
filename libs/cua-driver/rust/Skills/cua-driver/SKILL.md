@@ -2,7 +2,7 @@
 name: cua-driver
 description: Operate a native GUI app, a whole desktop or a web page on macOS, Windows or Linux with three tools (apps, computer, browser), as cua-driver commands or over MCP; pick an app, look at numbered controls, act by row, name or point, and check the result in the picture that comes back. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.91.1 # x-release-please-version
+  version: 0.92.0 # x-release-please-version
   openclaw:
     requires:
       bins:

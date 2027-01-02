@@ -4,7 +4,7 @@
 into text and icon regions. It does not capture the screen, choose an action, or
 send input.
 
-**Cua Driver 0.91 is the last version that runs it.** Later versions have no
+**Cua Driver 0.92 is the last version that runs it.** Later versions have no
 `perception` commands and no `parse_visual_regions` tool. The extension keeps its
 own crate, releases and tests, which run against Driver 0.91.1. The commands below
 are for that version.

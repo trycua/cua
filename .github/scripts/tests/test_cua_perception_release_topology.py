@@ -931,7 +931,7 @@ def test_trust_root_and_rfc8032_vector_match_the_driver_installer() -> None:
         trust
     )
     assert trust["activeKeyId"] == "cua-extension-ed25519-2026-09"
-    # Cua Driver up to 0.91 has this key compiled in, so it can never change.
+    # Cua Driver up to 0.92 has this key compiled in, so it can never change.
     assert trust["keys"][0]["publicKeyBase64"] == "6S31PpMbieaGirpl5r3sNRlsV1ufOPyw6It0oxmNkoo="
     assert trust["rotation"]["privateKeysStoredInRepository"] is False
     assert trust["keys"][0]["validFromUnix"] == 1790208000

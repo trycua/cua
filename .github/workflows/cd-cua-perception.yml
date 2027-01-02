@@ -55,8 +55,8 @@ env:
   # Reviewed OmniParser icon-detect ONNX conversion. The bytes are verified
   # against the icon-detect entry in artifacts.lock.json before use.
   REVIEWED_MODEL_ASSET_ID: "571471639"
-  # The last Cua Driver that can install this worker. 1.0 removed the
-  # integration, so the release gate checks the package with this one.
+  # A published Cua Driver that can install this worker. 1.0 removed the
+  # integration, so the release gate can't check the package with the newest.
   CONSUMER_DRIVER_VERSION: "0.91.1"
 
 jobs:

@@ -23,24 +23,28 @@ fn blocked(message: &'static str) -> Refusal {
     Refusal::new(RefusalCode::ExcludedAppBlocked, message).reason("app_excluded")
 }
 
+/// No display is this large. Within it a coordinate and its whole-pixel
+/// neighbours are exact, fit `i32`, and `DragPath::lerp` stays on the segment.
+const DESKTOP_LIMIT: f64 = 16_777_216.0;
+
 /// Whether some of the leg is inside the rectangle. The left and top edges
 /// belong to it, the right and bottom ones do not. A single point is a leg of
-/// no length.
+/// no length. Rounding can only turn a miss into a hit: the extents compare
+/// exactly, and a corner is beside the line only beyond the rounding error.
 fn crosses((from, to): (Point, Point), [left, top, right, bottom]: Edges) -> bool {
-    let (mut enter, mut leave) = (0f64, 1f64);
-    for (at, end, low, high) in [(from.0, to.0, left, right), (from.1, to.1, top, bottom)] {
-        let (by, last) = (end - at, high.next_down());
-        if by == 0. {
-            if !(low..=last).contains(&at) {
-                return false;
-            }
-        } else {
-            let (a, b) = ((low - at) / by, (last - at) / by);
-            enter = enter.max(a.min(b));
-            leave = leave.min(a.max(b));
-        }
+    let (last_x, last_y) = (right.next_down(), bottom.next_down());
+    let apart = |a: f64, b: f64, low: f64, last: f64| a.max(b) < low || a.min(b) > last;
+    if apart(from.0, to.0, left, last_x) || apart(from.1, to.1, top, last_y) {
+        return false;
     }
-    enter <= leave
+    let side = |(x, y): Point| {
+        let one = (to.0 - from.0) * (y - from.1);
+        let two = (to.1 - from.1) * (x - from.0);
+        let (turn, error) = (one - two, 4. * f64::EPSILON * (one.abs() + two.abs()));
+        i8::from(turn > error) - i8::from(turn < -error)
+    };
+    let sides = [(left, top), (last_x, top), (left, last_y), (last_x, last_y)].map(side);
+    sides != [1; 4] && sides != [-1; 4]
 }
 
 /// What of `frame` shows past everything in front of it. It cuts along the
@@ -95,17 +99,15 @@ fn reaches_refused(
     path: &[Point],
     allows: impl Fn(&InputSurface) -> bool,
 ) -> Result<bool, Refusal> {
-    // Two far-apart finite points can be further apart than a number holds.
-    let unmeasurable = |ends: &[Point]| {
-        let (from, to) = (ends[0], ends[1]);
-        !(to.0 - from.0).is_finite() || !(to.1 - from.1).is_finite()
-    };
-    if path.windows(2).any(unmeasurable) {
+    // A NaN is not within the limit either.
+    let within = |n: f64| n.abs() <= DESKTOP_LIMIT;
+    if !path.iter().all(|&(x, y)| within(x) && within(y)) {
         return Err(blocked("This drag cannot be measured. Nothing was sent."));
     }
     let edges = |surface: &InputSurface| {
         bounds_of(surface.window.bounds)
             .map(|[left, top, width, height]| [left, top, left + width, top + height])
+            .map_err(|_| unreadable())
     };
     // The driver's own overlay lets everything through.
     let others = || surfaces.iter().filter(|s| s.window.pid != Some(own));
@@ -141,6 +143,10 @@ fn reaches_refused(
     Ok(false)
 }
 
+fn unreadable() -> Refusal {
+    blocked("The windows under this point cannot be read. Nothing was sent.")
+}
+
 impl CaptureFilter {
     /// The inventory says whose surface it is. The process may have further
     /// names, and each of them can exclude it.
@@ -170,7 +176,9 @@ impl Exclusions {
         }
         let (rules, os) = (self.clone(), os.clone());
         let reached = spawn_blocking(move || {
-            let surfaces = os.visible_surfaces(&rules.filter)?;
+            let surfaces = os
+                .visible_surfaces(&rules.filter)
+                .map_err(|_| unreadable())?;
             reaches_refused(&surfaces, std::process::id(), &path, |surface| {
                 rules.filter.allows_input(&os, surface)
             })
@@ -181,9 +189,8 @@ impl Exclusions {
             Ok(Ok(true)) => Err(blocked(
                 "An excluded app is under this point. Nothing was sent.",
             )),
-            Ok(Err(_)) | Err(_) => Err(blocked(
-                "The windows under this point cannot be read. Nothing was sent.",
-            )),
+            Ok(Err(refusal)) => Err(refusal),
+            Err(_) => Err(unreadable()),
         }
     }
 
@@ -314,11 +321,48 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_too_long_to_measure_is_refused() {
-        let surfaces = [surface(VAULT, [100., 0., 500., 300.], Some(0))];
-        let path = [(-1e308, 120.), (1e308, 120.)];
-        let refusal = reaches_refused(&surfaces, OWN, &path, |_| false).unwrap_err();
-        assert!(refusal.is(RefusalCode::ExcludedAppBlocked));
+    fn a_path_outside_the_desktop_bound_is_refused() {
+        let surfaces = [surface(VAULT, [100., 100., 500., 300.], Some(0))];
+        // Rounding once made this diagonal miss the window it crosses.
+        let diagonal = [
+            (-1.152921504606847e18, -7.72819161675759e17),
+            (1.7293822569102715e18, 1.1592287425136387e18),
+        ];
+        let past = DESKTOP_LIMIT.next_up();
+        for path in [
+            &diagonal[..],
+            &[(-1e308, 120.), (1e308, 120.)],
+            &[(0., past)],
+            &[(0., 0.), (-past, 0.)],
+            &[(f64::NAN, 0.)],
+        ] {
+            let refusal = reaches_refused(&surfaces, OWN, path, |_| false).unwrap_err();
+            assert!(refusal.is(RefusalCode::ExcludedAppBlocked), "{path:?}");
+            assert!(
+                refusal.to_string().contains("cannot be measured"),
+                "{path:?}"
+            );
+        }
+        let edge = [(-DESKTOP_LIMIT, 0.), (DESKTOP_LIMIT, 0.)];
+        assert!(!reached(&surfaces, &edge));
+        // The test alone does not miss it either.
+        assert!(crosses(
+            (diagonal[0], diagonal[1]),
+            [100., 100., 600., 400.]
+        ));
+    }
+
+    #[test]
+    fn a_long_diagonal_drag_is_refused_where_it_barely_meets_the_vault() {
+        let vault = [surface(VAULT, [100., 100., 50., 50.], Some(0))];
+        // Through the top left corner only, far from both ends.
+        let touching = [(-2_999_900., 7_000_100.), (3_000_100., -6_999_900.)];
+        assert!(reached(&vault, &touching));
+        let short = [(-2_999_901., 7_000_098.), (3_000_099., -6_999_902.)];
+        assert!(!reached(&vault, &short));
+        // Across the middle, at a slope no number holds exactly.
+        let across = [(-9_000_000.1, -2_999_960.0), (9_000_000.7, 3_000_127.2)];
+        assert!(reached(&vault, &across));
     }
 
     /// The front window only starts where the vault ends, however small that
@@ -329,7 +373,7 @@ mod tests {
             surface(2, [600., 0., 100., 300.], Some(0)),
             surface(VAULT, [100., 0., 500., 300.], Some(1)),
         ];
-        assert!(reached(&surfaces, &[(-1e12, 120.), (1e12 + 600., 120.)]));
+        assert!(reached(&surfaces, &[(-1.6e7, 120.), (1.6e7, 120.)]));
     }
 
     #[test]

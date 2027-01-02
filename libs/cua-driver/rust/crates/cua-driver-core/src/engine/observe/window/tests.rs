@@ -2151,6 +2151,23 @@ mod exclusion {
         assert!(crate::engine::act::tests::steps(&os).is_empty());
     }
 
+    /// The switch is answered before the windows are read for exclusions.
+    #[tokio::test]
+    async fn desktop_input_that_is_off_is_refused_without_the_window_list() {
+        let click = json!({"scope":"desktop", "x":1, "y":1});
+        let mut policy = excluding_pid_4();
+        policy.desktop = false;
+        for fails in [false, true] {
+            let os = Fixture::default();
+            os.0.windows.lock().unwrap().clear();
+            os.0.inventory_fails
+                .store(fails, std::sync::atomic::Ordering::Release);
+            let session = session(&os, policy.clone());
+            refused(&session, "click", click.clone(), "desktop_mode_not_allowed").await;
+            assert!(crate::engine::act::tests::steps(&os).is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn unreadable_or_damaged_file_refuses_both_capture_and_input() {
         let os = Fixture::default();

@@ -479,8 +479,8 @@ impl<O: Os> Session<O> {
         state.in_flight += 1;
         Ok(CallGuard(self))
     }
-    /// The host's limits on one action: what the driver never does, the fixed
-    /// policy, then the host's hook.
+    /// What the driver never does, then the host's hook. [`Session::run`] has
+    /// already applied the fixed policy.
     async fn authorize(&self, cmd: &mut Command<O>) -> Result<Authorized, Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.target.pid;
@@ -504,9 +504,6 @@ impl<O: Os> Session<O> {
             )
             .into());
         }
-        self.policy
-            .admit(name, cmd.desktop_input(), cmd.foreground())
-            .map_err(ToolResult::from)?;
         if cmd.existing_profile() && !self.policy.existing_browser_profiles {
             let message =
                 "The host policy does not allow attaching to an existing browser profile.";
@@ -631,6 +628,15 @@ impl<O: Os> Session<O> {
     pub async fn run<R: Request<O>>(&self, req: R) -> Result<R::Output, Refusal> {
         let _call = self.admit()?;
         let mut command = req.command();
+        // The fixed policy needs no OS call, so it answers before anything
+        // reads the windows, also on a locked screen.
+        self.policy
+            .admit(
+                command.name.as_str(),
+                command.desktop_input(),
+                command.foreground(),
+            )
+            .map_err(ToolResult::from)?;
         let policy = self
             .exclusions
             .as_ref()

@@ -9,7 +9,7 @@
 //! same session's `get_window_state` / `get_desktop_state` handler so snapshot
 //! and capture ownership stays in one runtime authority.
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::{
     driver::Session,
@@ -83,6 +83,8 @@ fn parse_opt_bool(tool: &str, key: &str, value: Option<Value>) -> Result<bool, T
     match value {
         None => Ok(false),
         Some(Value::Bool(flag)) => Ok(flag),
+        Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("false") => Ok(false),
         Some(other) => Err(invalid_arg(
             tool,
             format!("{key} must be a boolean, got {other}"),
@@ -107,15 +109,6 @@ pub(crate) fn reject_in_step_detail(args: &Value) -> Option<String> {
     None
 }
 
-/// Reject [`SCREENSHOT_AFTER_ARG`] / [`INCLUDE_TREE_ARG`] on internal step
-/// dispatch so they can never be silently dropped or leak into strict decoders.
-pub(crate) fn reject_in_step(tool: &str, args: &Value) -> Result<(), ToolResult> {
-    if let Some(detail) = reject_in_step_detail(args) {
-        return Err(invalid_arg(tool, detail));
-    }
-    Ok(())
-}
-
 /// Validate and remove [`SCREENSHOT_AFTER_ARG`] and [`INCLUDE_TREE_ARG`] from
 /// `args` before action decoding so `#[serde(deny_unknown_fields)]` inputs see
 /// only their native fields.
@@ -138,9 +131,7 @@ pub fn take_from_args(tool: &str, args: &mut Value) -> Result<PostActionVerify, 
     };
     let screenshot_after = parse_opt_bool(tool, SCREENSHOT_AFTER_ARG, raw_shot)?;
     let include_tree = parse_opt_bool(tool, INCLUDE_TREE_ARG, raw_tree)?;
-    let desktop_target = args.get("scope").and_then(Value::as_str) == Some("desktop")
-        || args.pointer("/target/kind").and_then(Value::as_str) == Some("desktop");
-    if include_tree && desktop_target {
+    if include_tree && (args["scope"] == "desktop" || args["target"]["kind"] == "desktop") {
         return Err(invalid_arg(
             tool,
             "include_tree requires a window target and cannot be combined with a desktop target"
@@ -153,27 +144,55 @@ pub fn take_from_args(tool: &str, args: &mut Value) -> Result<PostActionVerify, 
     })
 }
 
-fn first_text(result: &ToolResult) -> String {
+fn nonempty_text(item: &Content) -> Option<&str> {
+    match item {
+        Content::Text { text, .. } if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+fn first_text(result: &ToolResult) -> &str {
     result
         .content
         .iter()
-        .find_map(|item| match item {
-            Content::Text { text, .. } if !text.trim().is_empty() => Some(text.trim().to_owned()),
-            _ => None,
-        })
-        .unwrap_or_else(|| "observation failed".to_owned())
+        .find_map(nonempty_text)
+        .map(str::trim)
+        .unwrap_or("observation failed")
 }
 
-/// Execute the requested post-action observation through the owning `session`
-/// and append its text/image content blocks to `result` without altering the
-/// closed `ActionResult` `structuredContent`.
+fn append(result: &mut ToolResult, item: Content) {
+    if let (Some(Value::Object(fields)), Some(text)) =
+        (&mut result.structured_content, nonempty_text(&item))
+    {
+        match fields.get_mut("summary") {
+            Some(Value::String(summary)) if !summary.trim().is_empty() => {
+                summary.push('\n');
+                summary.push_str(text);
+            }
+            _ => {
+                fields.insert("summary".into(), text.into());
+            }
+        }
+    }
+    result.content.push(item);
+}
+
+fn unavailable(result: &mut ToolResult, detail: impl std::fmt::Display) {
+    append(
+        result,
+        Content::text(format!(
+            "[post_action_verify] observation unavailable: {detail}"
+        )),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attach<B: Os>(
     session: &Session<B>,
     verify: PostActionVerify,
     desktop_scope: bool,
     display_id: &str,
-    session_label: Option<&Value>,
+    session_label: Option<&str>,
     resolved_pid: Option<u32>,
     resolved_window_id: Option<u64>,
     result: &mut ToolResult,
@@ -182,88 +201,52 @@ pub(crate) async fn attach<B: Os>(
         return;
     }
 
-    let mut pid = resolved_pid;
-    let mut window_id = resolved_window_id;
-    if !desktop_scope && pid.is_none() {
-        let os = session.os.clone();
-        let exclusions = session.exclusions.clone();
-        match crate::desktop_state::spawn_blocking(move || {
-            crate::active_context::read(&os, exclusions.as_deref())
-        })
-        .await
-        {
-            Ok(Ok(ctx)) => {
-                if ctx.excluded {
-                    result.content.push(Content::text(
-                        "[post_action_verify] observation skipped: active window is excluded",
-                    ));
-                    return;
+    let pid = match (resolved_pid, resolved_window_id) {
+        _ if desktop_scope => None,
+        (Some(pid), _) => Some(pid),
+        (None, Some(wid)) => {
+            let os = session.os.clone();
+            match crate::desktop_state::spawn_blocking(move || os.window_owner(wid)).await {
+                Ok(Some(owner)) if owner != 0 => Some(owner),
+                _ => {
+                    return unavailable(
+                        result,
+                        format_args!("could not resolve owning pid for window_id {wid}"),
+                    )
                 }
-                pid = ctx.frontmost_pid;
-                window_id = window_id.or(ctx.frontmost_window_id);
             }
-            Ok(Err(refusal)) => {
-                result.content.push(Content::text(format!(
-                    "[post_action_verify] observation unavailable: {refusal}"
-                )));
-                return;
-            }
-            Err(_) => {}
         }
-    }
-
-    let obs = if desktop_scope {
-        let mut obs_args = Map::new();
-        obs_args.insert("display_id".to_owned(), json!(display_id));
-        if let Some(label) = session_label {
-            obs_args.insert("session".to_owned(), label.clone());
+        (None, None) if verify.screenshot_after && !verify.include_tree => None,
+        (None, None) => {
+            return unavailable(
+                result,
+                "no target window could be resolved for include_tree",
+            )
         }
-        session
-            .run_step("get_desktop_state", Value::Object(obs_args))
-            .await
-    } else if let Some(target_pid) = pid {
-        let mut obs_args = Map::new();
-        obs_args.insert("pid".to_owned(), json!(target_pid));
-        if let Some(wid) = window_id {
-            obs_args.insert("window_id".to_owned(), json!(wid));
-        }
-        obs_args.insert(
-            "include_screenshot".to_owned(),
-            json!(verify.screenshot_after),
-        );
-        obs_args.insert(
-            "include_accessibility_tree".to_owned(),
-            json!(verify.include_tree),
-        );
-        if let Some(label) = session_label {
-            obs_args.insert("session".to_owned(), label.clone());
-        }
-        session
-            .run_step("get_window_state", Value::Object(obs_args))
-            .await
-    } else if verify.screenshot_after && !verify.include_tree {
-        let mut obs_args = Map::new();
-        obs_args.insert("display_id".to_owned(), json!(display_id));
-        if let Some(label) = session_label {
-            obs_args.insert("session".to_owned(), label.clone());
-        }
-        session
-            .run_step("get_desktop_state", Value::Object(obs_args))
-            .await
-    } else {
-        result.content.push(Content::text(
-            "[post_action_verify] observation unavailable: no target or frontmost window could be resolved for include_tree",
-        ));
-        return;
     };
-
-    if obs.is_error == Some(true) {
-        let detail = first_text(&obs);
-        result.content.push(Content::text(format!(
-            "[post_action_verify] observation unavailable: {detail}"
-        )));
+    let (tool, mut args) = if let Some(pid) = pid {
+        let mut args = json!({
+            "pid": pid,
+            "include_screenshot": verify.screenshot_after,
+            "include_accessibility_tree": verify.include_tree,
+        });
+        if let Some(id) = resolved_window_id {
+            args["window_id"] = id.into();
+        }
+        ("get_window_state", args)
     } else {
-        result.content.extend(obs.content);
+        ("get_desktop_state", json!({"display_id": display_id}))
+    };
+    if let Some(label) = session_label {
+        args["session"] = label.into();
+    }
+    let obs = session.run_step(tool, args, false).await;
+    if obs.is_error == Some(true) {
+        unavailable(result, first_text(&obs));
+    } else {
+        for item in obs.content {
+            append(result, item);
+        }
     }
 }
 
@@ -276,16 +259,13 @@ mod tests {
         command::Pixels,
         engine::observe::window::tests::Fake,
         os::DeliveryOutcome,
-        restrictions::{PermissionMode, Restrictions},
+        screen_lock::{admit, LockScope, LockState},
         snapshot_test_support::Payload,
-        window_target::TargetResolver,
-        wire::{Bound, ToolDef, Wire},
-        Driver,
+        wire::{Bound, Operation, Services, Wire},
+        Driver, Restrictions,
     };
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    };
+    use cua_driver_contract::Platform;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn defaults_to_off_and_strips_flags_from_args() {
@@ -321,297 +301,230 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_non_boolean_values_and_desktop_tree_combination() {
-        for bad in [json!(null), json!(1), json!("yes"), json!([])] {
-            let mut s = json!({"screenshot_after": bad.clone()});
-            let err = take_from_args("click", &mut s).unwrap_err();
-            assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
-
-            let mut t = json!({"include_tree": bad});
-            let err = take_from_args("click", &mut t).unwrap_err();
-            assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
-        }
-
-        let mut desktop_tree = json!({
-            "scope": "desktop",
-            "x": 10,
-            "y": 20,
-            "include_tree": true
-        });
-        let err = take_from_args("click", &mut desktop_tree).unwrap_err();
-        assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
-
-        let mut typed_desktop_tree = json!({
-            "target": {"kind": "desktop"},
-            "x": 10,
-            "y": 20,
-            "include_tree": true
-        });
-        let err = take_from_args("click", &mut typed_desktop_tree).unwrap_err();
-        assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
-    }
-
     type CallLog = Arc<Mutex<Vec<Value>>>;
 
-    fn click_def() -> ToolDef {
-        ToolDef {
-            name: "click".into(),
-            description: "click probe".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "pid": {"type": "integer"},
-                    "window_id": {"type": "integer"},
-                    "element_token": {"type": "string"},
-                    "x": {"type": "number"},
-                    "y": {"type": "number"},
-                    "scope": crate::tool_schema::scope_schema(),
-                    "fail": {"type": "boolean"}
-                },
-                "additionalProperties": false
-            }),
-            read_only: false,
-            destructive: false,
-            idempotent: false,
-            open_world: false,
-        }
+    const TREE: &str = "[s00000001:0] button \"OK\"";
+
+    fn action(text: &str) -> ToolResult {
+        let record = DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay).record;
+        ToolResult::text(text).with_action_record(record)
     }
 
-    fn window_state_def() -> ToolDef {
-        ToolDef {
-            name: "get_window_state".into(),
-            description: "window state probe".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "pid": {"type": "integer"},
-                    "window_id": {"type": "integer"},
-                    "include_screenshot": {"type": "boolean"},
-                    "include_accessibility_tree": {"type": "boolean"},
-                    "max_elements": {"type": "integer"},
-                    "since": {"type": ["string", "null"]}
-                },
-                "additionalProperties": false
-            }),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        }
+    fn register_native(services: &mut Services, op: Operation, platform: Platform) {
+        services.operations.insert(op.name().into(), op);
+        services.describe(op.definition(platform));
     }
 
-    fn desktop_state_def() -> ToolDef {
-        ToolDef {
-            name: "get_desktop_state".into(),
-            description: "desktop state probe".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "display_id": {"type": "string"}
-                },
-                "additionalProperties": false
-            }),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        }
-    }
-
-    fn test_wire() -> (Arc<Wire>, CallLog, CallLog, CallLog, Arc<AtomicBool>) {
-        let mut wire = Wire::for_batch_probes();
-        let click_calls = Arc::new(Mutex::new(Vec::new()));
-        let win_calls = Arc::new(Mutex::new(Vec::new()));
-        let desk_calls = Arc::new(Mutex::new(Vec::new()));
-        let fail_obs = Arc::new(AtomicBool::new(false));
-
-        let c_log = click_calls.clone();
-        wire.register_handler(click_def(), move |args| {
-            let c_log = c_log.clone();
+    fn window_observer(services: &mut Services) -> CallLog {
+        let calls = CallLog::default();
+        let log = calls.clone();
+        services.register_handler(Operation::Window.definition(Platform::Linux), move |args| {
+            log.lock().unwrap().push(args.clone());
             async move {
-                c_log.lock().unwrap().push(args.clone());
-                if args["fail"] == true {
-                    return ToolResult::error("click refused").with_structured(json!({
-                        "code": "window_not_found",
-                        "effect": "refused",
-                        "status": "refused",
-                        "refusal": {"code": "window_not_found", "message": "click refused"}
-                    }));
-                }
-                let record =
-                    DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay).record;
-                ToolResult::text("Clicked target.").with_action_record(record)
-            }
-        });
-
-        let w_log = win_calls.clone();
-        let w_fail = fail_obs.clone();
-        wire.register_handler(window_state_def(), move |args| {
-            let w_log = w_log.clone();
-            let w_fail = w_fail.clone();
-            async move {
-                w_log.lock().unwrap().push(args.clone());
-                if w_fail.load(Ordering::Relaxed) {
-                    return ToolResult::error("window disappeared after action");
-                }
-                let mut content = Vec::new();
+                let mut result = ToolResult::default();
                 if args["include_accessibility_tree"] == true {
-                    content.push(Content::text("[s00000001:0] button \"OK\""));
-                } else {
-                    content.push(Content::text("capture_id: cap_after_1"));
+                    result.content.push(Content::text(TREE));
                 }
                 if args["include_screenshot"] == true {
-                    content.push(Content::image_png("cG5n".into()));
+                    result
+                        .content
+                        .push(Content::text("capture_id: cap_after_1"));
+                    result.content.push(Content::image_png("cG5n".into()));
                 }
-                ToolResult {
-                    content,
-                    is_error: None,
-                    structured_content: None,
-                    action_record: None,
-                }
+                result
             }
         });
+        calls
+    }
 
-        let d_log = desk_calls.clone();
-        wire.register_handler(desktop_state_def(), move |args| {
-            let d_log = d_log.clone();
-            async move {
-                d_log.lock().unwrap().push(args);
-                ToolResult {
-                    content: vec![
-                        Content::text("desktop capture_id: cap_desk_1"),
-                        Content::image_png("ZGVzaw==".into()),
-                    ],
-                    is_error: None,
-                    structured_content: None,
-                    action_record: None,
-                }
-            }
+    fn test_wire() -> (Wire, CallLog, CallLog, CallLog) {
+        let mut wire = Wire::build(Fake::<'l'>::default());
+        let click_calls = CallLog::default();
+        let desk_calls = CallLog::default();
+
+        let log = click_calls.clone();
+        wire.register_handler(Operation::Click.definition(Platform::Linux), move |args| {
+            log.lock().unwrap().push(args);
+            async { action("Clicked target.") }
         });
-
-        wire.mode = PermissionMode::Unrestricted;
-        wire.register_session_tools();
-        (Arc::new(wire), click_calls, win_calls, desk_calls, fail_obs)
-    }
-
-    #[tokio::test]
-    async fn single_round_trip_attaches_opt_in_observation_and_keeps_closed_action_result() {
-        let (wire, click_calls, win_calls, desk_calls, _fail_obs) = test_wire();
-
-        // 1. Default off: zero post-action observations.
-        let plain = wire
-            .invoke(
-                "click",
-                json!({"pid": 42, "window_id": 7, "x": 10, "y": 20}),
-            )
-            .await;
-        assert_ne!(plain.is_error, Some(true));
-        assert_eq!(win_calls.lock().unwrap().len(), 0);
-        assert_eq!(plain.content.len(), 1);
-
-        // 2. Opt-in screenshot_after + include_tree on window action.
-        let verified = wire
-            .invoke(
-                "click",
-                json!({
-                    "pid": 42,
-                    "window_id": 7,
-                    "x": 10,
-                    "y": 20,
-                    "screenshot_after": true,
-                    "include_tree": true
-                }),
-            )
-            .await;
-        assert_ne!(verified.is_error, Some(true));
-        assert!(click_calls.lock().unwrap()[1]
-            .get(SCREENSHOT_AFTER_ARG)
-            .is_none());
-        let w_args = win_calls.lock().unwrap()[0].clone();
-        assert_eq!(w_args["pid"], 42);
-        assert_eq!(w_args["window_id"], 7);
-        assert_eq!(w_args["include_screenshot"], true);
-        assert_eq!(w_args["include_accessibility_tree"], true);
-        cua_driver_contract::validate_success_output(
-            "click",
-            verified.structured_content.clone().unwrap(),
-        )
-        .expect("ActionResult structuredContent remains strictly conforming");
-        assert!(verified
-            .content
-            .iter()
-            .any(|c| matches!(c, Content::Image { .. })));
-        assert!(verified.content.iter().any(
-            |c| matches!(c, Content::Text { text, .. } if text.contains("[s00000001:0] button \"OK\""))
-        ));
-
-        // 3. Desktop scope with screenshot_after routes to get_desktop_state.
-        let desk = wire
-            .invoke(
-                "click",
-                json!({
-                    "scope": "desktop",
-                    "x": 10,
-                    "y": 20,
-                    "screenshot_after": true
-                }),
-            )
-            .await;
-        assert_ne!(desk.is_error, Some(true));
-        assert_eq!(desk_calls.lock().unwrap().len(), 1);
-        assert!(desk
-            .content
-            .iter()
-            .any(|c| matches!(c, Content::Image { .. })));
-
-        // 4. Failed/refused action never triggers post-action observation.
-        let failed = wire
-            .invoke(
-                "click",
-                json!({
-                    "pid": 42,
-                    "window_id": 7,
-                    "x": 10,
-                    "y": 20,
-                    "fail": true,
-                    "screenshot_after": true,
-                    "include_tree": true
-                }),
-            )
-            .await;
-        assert_eq!(failed.is_error, Some(true));
-        assert_eq!(win_calls.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn typed_desktop_target_with_include_tree_is_rejected_after_normalization() {
-        let (wire, click_calls, win_calls, desk_calls, _fail_obs) = test_wire();
-
-        let rejected = wire
-            .invoke(
-                "click",
-                json!({
-                    "target": {"kind": "desktop"},
-                    "x": 10,
-                    "y": 20,
-                    "include_tree": true
-                }),
-            )
-            .await;
-        assert_eq!(rejected.is_error, Some(true));
-        assert_eq!(
-            rejected.structured_content.unwrap()["code"],
-            "invalid_arguments"
+        wire.register_handler(Operation::Hover.definition(Platform::Linux), |_| async {
+            action("Moved cursor.")
+        });
+        let win_calls = window_observer(&mut wire);
+        let log = desk_calls.clone();
+        wire.register_handler(
+            Operation::Desktop.definition(Platform::Linux),
+            move |args| {
+                log.lock().unwrap().push(args);
+                async {
+                    ToolResult {
+                        content: vec![
+                            Content::text("desktop capture_id: cap_desk_1"),
+                            Content::image_png("ZGVzaw==".into()),
+                        ],
+                        ..Default::default()
+                    }
+                }
+            },
         );
-        assert_eq!(click_calls.lock().unwrap().len(), 0);
-        assert_eq!(win_calls.lock().unwrap().len(), 0);
-        assert_eq!(desk_calls.lock().unwrap().len(), 0);
+        wire.register_session_tools();
+        (wire, click_calls, win_calls, desk_calls)
+    }
+
+    fn has_image(result: &ToolResult) -> bool {
+        result
+            .content
+            .iter()
+            .any(|c| matches!(c, Content::Image { .. }))
+    }
+
+    fn checked_summary<'a>(tool: &str, result: &'a ToolResult) -> &'a str {
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let structured = result.structured_content.as_ref().unwrap();
+        assert!(cua_driver_contract::validate_success_output(tool, structured.clone()).unwrap());
+        let text = result
+            .content
+            .iter()
+            .filter_map(nonempty_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(structured["summary"], text);
+        structured["summary"].as_str().unwrap()
+    }
+
+    fn assert_unavailable(tool: &str, result: &ToolResult, reason: &str) {
+        let summary = checked_summary(tool, result);
+        assert!(!has_image(result));
+        let Some(Content::Text { text, .. }) = result.content.last() else {
+            panic!("missing observation note: {result:?}");
+        };
+        assert!(
+            text.starts_with("[post_action_verify] observation unavailable: "),
+            "{text}"
+        );
+        assert!(text.contains(reason), "{text}");
+        assert!(summary.ends_with(text));
+    }
+
+    #[tokio::test]
+    async fn click_observes_only_the_requested_blocks_and_preserves_the_action_summary() {
+        let (wire, clicks, windows, desktops) = test_wire();
+        let target = json!({"pid": 42, "window_id": 7, "x": 10, "y": 20, "session": "editor"});
+        for (flags, screenshot, tree) in [
+            (json!({}), false, false),
+            (
+                json!({"screenshot_after": "false", "include_tree": " FaLsE "}),
+                false,
+                false,
+            ),
+            (json!({"include_tree": true}), false, true),
+            (json!({"screenshot_after": "true"}), true, false),
+            (
+                json!({"screenshot_after": true, "include_tree": true}),
+                true,
+                true,
+            ),
+            (
+                json!({"screenshot_after": "true", "include_tree": " TRUE "}),
+                true,
+                true,
+            ),
+        ] {
+            let mut args = target.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(flags.as_object().unwrap().clone());
+            let result = wire.invoke("click", args).await;
+            let summary = checked_summary("click", &result);
+            assert!(summary.starts_with("Clicked target."));
+            assert_eq!(summary.contains(TREE), tree);
+            assert_eq!(summary.contains("capture_id: cap_after_1"), screenshot);
+            assert_eq!(has_image(&result), screenshot);
+            assert_eq!(clicks.lock().unwrap().pop().as_ref(), Some(&target));
+            let expected = (screenshot || tree).then(|| {
+                json!({
+                    "pid": 42, "window_id": 7, "session": "editor",
+                    "include_screenshot": screenshot, "include_accessibility_tree": tree
+                })
+            });
+            assert_eq!(windows.lock().unwrap().pop(), expected);
+            assert!(windows.lock().unwrap().is_empty());
+        }
+        assert!(desktops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_flags_and_desktop_trees_are_rejected_before_input() {
+        let (wire, clicks, windows, desktops) = test_wire();
+        for key in [SCREENSHOT_AFTER_ARG, INCLUDE_TREE_ARG] {
+            for value in [json!(null), json!(1), json!("yes"), json!([]), json!({})] {
+                let mut args = json!({"pid": 42, "window_id": 7, "x": 10, "y": 20});
+                args[key] = value;
+                let reply = wire.invoke("click", args).await;
+                assert_eq!(reply.is_error, Some(true), "{reply:?}");
+                assert_eq!(
+                    reply.structured_content.unwrap()["code"],
+                    "invalid_arguments"
+                );
+            }
+        }
+        for mut args in [
+            json!({"scope": "desktop", "x": 10, "y": 20}),
+            json!({"target": {"kind": "desktop"}, "x": 10, "y": 20}),
+        ] {
+            args["include_tree"] = true.into();
+            let reply = wire.invoke("click", args).await;
+            assert_eq!(reply.is_error, Some(true), "{reply:?}");
+            assert_eq!(
+                reply.structured_content.unwrap()["code"],
+                "invalid_arguments"
+            );
+        }
+        assert!(clicks.lock().unwrap().is_empty());
+        assert!(windows.lock().unwrap().is_empty());
+        assert!(desktops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn desktop_screenshot_keeps_the_requested_display_and_session() {
+        let (wire, _, windows, desktops) = test_wire();
+        let args = json!({
+            "target": {"kind": "desktop", "display_id": "external"},
+            "session": "monitor", "x": 10, "y": 20, "screenshot_after": true
+        });
+        let result = wire.invoke("click", args).await;
+        assert_eq!(
+            checked_summary("click", &result),
+            "Clicked target.\ndesktop capture_id: cap_desk_1"
+        );
+        assert!(has_image(&result));
+        assert_eq!(
+            *desktops.lock().unwrap(),
+            [json!({"display_id": "external", "session": "monitor"})]
+        );
+        assert!(windows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_action_skips_observation() {
+        let (mut wire, _, windows, desktops) = test_wire();
+        wire.register_handler(Operation::Click.definition(Platform::Linux), |_| async {
+            ToolResult::error("click refused")
+        });
+        let args = json!({
+            "pid": 42, "window_id": 7, "x": 10, "y": 20,
+            "screenshot_after": true, "include_tree": true
+        });
+        let result = wire.invoke("click", args).await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(first_text(&result), "click refused");
+        assert!(windows.lock().unwrap().is_empty());
+        assert!(desktops.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn desktop_frame_window_target_with_include_tree_follows_platform_normalization() {
-        let (wire, click_calls, win_calls, desk_calls, _fail_obs) = test_wire();
+        let (wire, click_calls, win_calls, desk_calls) = test_wire();
 
         let result = wire
             .invoke(
@@ -642,9 +555,7 @@ mod tests {
             assert_eq!(w_args["window_id"], 7);
             assert_eq!(w_args["include_screenshot"], false);
             assert_eq!(w_args["include_accessibility_tree"], true);
-            assert!(result.content.iter().any(
-                |c| matches!(c, Content::Text { text, .. } if text.contains("[s00000001:0] button \"OK\""))
-            ));
+            assert!(checked_summary("click", &result).ends_with(TREE));
         } else {
             assert_eq!(result.is_error, Some(true));
             assert_eq!(
@@ -657,13 +568,15 @@ mod tests {
 
     #[tokio::test]
     async fn run_steps_rejects_post_action_verify_flags_instead_of_silently_dropping_them() {
-        let (wire, click_calls, win_calls, desk_calls, _fail_obs) = test_wire();
+        let (wire, click_calls, win_calls, desk_calls) = test_wire();
 
         for step in [
             json!({"tool": "click", "args": {"x": 10, "y": 20, "screenshot_after": true}}),
             json!({"tool": "click", "args": {"x": 10, "y": 20, "include_tree": true}}),
             json!({"tool": "click", "args": {"x": 10, "y": 20, "screenshot_after": false}}),
             json!({"tool": "click", "x": 10, "y": 20, "screenshot_after": true}),
+            json!({"tool": "click", "x": 10, "y": 20, "screenshot_after": null}),
+            json!({"tool": "click", "x": 10, "y": 20, "include_tree": {}}),
             json!({"click": {"x": 10, "y": 20, "include_tree": true}}),
             json!({"tool": "click", "args": {"x": 10, "y": 20}, "screenshot_after": true}),
         ] {
@@ -691,154 +604,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn excluded_frontmost_window_never_falls_back_to_desktop_capture() {
-        let os = Fake::<'l'>::default();
-        // Fake::<'l'> reports frontmost pid 4 / window_id 9 (KeePassXC).
-        let restrictions = Restrictions::parse("excluded_apps: {exclude_pids: [4]}").unwrap();
-        let mut driver = Driver::new(os, restrictions);
-        let win_calls = Arc::new(Mutex::new(Vec::new()));
-        let desk_calls = Arc::new(Mutex::new(Vec::new()));
-
-        let w_log = win_calls.clone();
-        driver
-            .services
-            .register_handler(window_state_def(), move |args| {
-                let w_log = w_log.clone();
-                async move {
-                    w_log.lock().unwrap().push(args);
-                    ToolResult::text("should not run")
-                }
-            });
-        let d_log = desk_calls.clone();
-        driver
-            .services
-            .register_handler(desktop_state_def(), move |args| {
-                let d_log = d_log.clone();
-                async move {
-                    d_log.lock().unwrap().push(args);
-                    ToolResult {
-                        content: vec![Content::image_png("bGVhaw==".into())],
-                        is_error: None,
-                        structured_content: None,
-                        action_record: None,
-                    }
-                }
-            });
-
-        let session = Arc::new(driver).session(Default::default());
-        let mut reply = ToolResult::text("Pressed key.");
-        attach(
-            &session,
-            PostActionVerify {
-                screenshot_after: true,
-                include_tree: false,
-            },
-            false,
-            "primary",
-            None,
-            None,
-            None,
-            &mut reply,
-        )
-        .await;
-
-        assert_ne!(reply.is_error, Some(true), "{reply:?}");
-        assert_eq!(win_calls.lock().unwrap().len(), 0);
-        assert_eq!(
-            desk_calls.lock().unwrap().len(),
-            0,
-            "excluded active window must never fall back to get_desktop_state"
-        );
-        assert!(
-            !reply
-                .content
-                .iter()
-                .any(|c| matches!(c, Content::Image { .. })),
-            "desktop screenshot must be withheld"
-        );
-        assert!(reply.content.iter().any(|c| matches!(
-            c,
-            Content::Text { text, .. }
-                if text.contains("[post_action_verify] observation skipped: active window is excluded")
-        )));
-    }
-
-    #[tokio::test]
-    async fn element_token_targeting_preserves_window_id_in_resolver_and_verification() {
-        // 1. Direct TargetResolver::resolve test: token-only and pid+token both preserve window_id.
-        let rows = crate::observations::Observations::default();
-        let snap = rows.publish(42, 77, Payload(vec![1]));
-        let token = crate::element_token::token_for(snap, 0);
-        let resolver = TargetResolver {
-            token_owner: true,
-            ..TargetResolver::new(|_| Vec::new())
-        };
-
-        let mut token_only = json!({"element_token": token});
-        resolver
-            .resolve(&mut token_only, &rows, false)
-            .await
-            .unwrap();
-        assert_eq!(token_only["pid"], 42);
-        assert_eq!(token_only["window_id"], 77);
-
-        let mut pid_and_token = json!({"pid": 42, "element_token": token});
-        resolver
-            .resolve(&mut pid_and_token, &rows, false)
-            .await
-            .unwrap();
-        assert_eq!(pid_and_token["pid"], 42);
-        assert_eq!(pid_and_token["window_id"], 77);
-
-        // 2. End-to-end session dispatch test: post-action verification targets exact window_id.
-        let os = Fake::<'l'>::default();
-        let mut driver = Driver::new(os, Restrictions::default());
-        let win_calls = Arc::new(Mutex::new(Vec::new()));
-        driver.services.register_handler(click_def(), |_| async {
-            let record = DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay).record;
-            ToolResult::text("Clicked element.").with_action_record(record)
-        });
-        let w_log = win_calls.clone();
-        driver
-            .services
-            .register_handler(window_state_def(), move |args| {
-                let w_log = w_log.clone();
-                async move {
-                    w_log.lock().unwrap().push(args);
-                    ToolResult::text("[s00000002:0] button \"Done\"")
-                }
-            });
-
-        let session = Arc::new(driver).session(Default::default());
-        let session_snap = session.snapshots.rows.publish(42, 88, Payload(vec![1]));
-        let session_token = crate::element_token::token_for(session_snap, 0);
-
-        let reply = session
-            .invoke(
-                "click",
-                json!({
-                    "element_token": session_token,
-                    "screenshot_after": true,
-                    "include_tree": true
-                }),
-                Pixels::Screenshot,
-                false,
-            )
-            .await;
-
-        assert_ne!(reply.is_error, Some(true), "{reply:?}");
-        assert_eq!(win_calls.lock().unwrap().len(), 1);
-        let w_args = win_calls.lock().unwrap()[0].clone();
-        assert_eq!(w_args["pid"], 42);
-        assert_eq!(w_args["window_id"], 88);
-        assert_eq!(w_args["include_screenshot"], true);
-        assert_eq!(w_args["include_accessibility_tree"], true);
-    }
-
-    #[tokio::test]
     async fn observation_error_preserves_action_success_and_appends_note() {
-        let (wire, _click_calls, win_calls, _desk_calls, fail_obs) = test_wire();
-        fail_obs.store(true, Ordering::Relaxed);
+        let (mut wire, ..) = test_wire();
+        wire.register_handler(Operation::Window.definition(Platform::Linux), |_| async {
+            ToolResult::error("window disappeared after action")
+        });
 
         let reply = wire
             .invoke(
@@ -853,68 +623,316 @@ mod tests {
             )
             .await;
 
-        assert_ne!(reply.is_error, Some(true));
-        assert_eq!(win_calls.lock().unwrap().len(), 1);
-        assert!(reply.content.iter().any(|c| matches!(
-            c,
-            Content::Text { text, .. }
-                if text.contains("[post_action_verify] observation unavailable: window disappeared after action")
-        )));
+        assert_unavailable("click", &reply, "window disappeared after action");
     }
 
     #[tokio::test]
-    async fn include_tree_alone_and_string_scalar_coercion_work_end_to_end() {
-        let (wire, _click_calls, win_calls, _desk_calls, _fail_obs) = test_wire();
+    async fn observation_text_can_supply_a_missing_action_summary() {
+        let (mut wire, ..) = test_wire();
+        wire.register_handler(Operation::Click.definition(Platform::Linux), |_| async {
+            action("")
+        });
+        wire.register_handler(Operation::Window.definition(Platform::Linux), |_| async {
+            ToolResult {
+                content: vec![
+                    Content::text("  "),
+                    Content::text(TREE),
+                    Content::text("\n"),
+                ],
+                ..Default::default()
+            }
+        });
+        let args = json!({"pid": 42, "window_id": 7, "x": 1, "y": 2, "include_tree": true});
+        let result = wire.invoke("click", args).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(result.structured_content.unwrap()["summary"], TREE);
+    }
 
-        // 1. include_tree: true alone (screenshot_after defaults to false).
-        let tree_only = wire
+    #[tokio::test]
+    async fn native_click_returns_the_window_tree_and_image_in_one_call() {
+        let os = Fake::<'l'>::default();
+        let driver =
+            crate::engine::act::tests::with_tools(&os, &[Operation::Click, Operation::Window]);
+        let session = driver.session(Default::default());
+        let args = json!({
+            "pid": 4, "window_id": 9, "x": 1, "y": 2,
+            "include_tree": true, "screenshot_after": true
+        });
+        let reply = session
+            .invoke("click", args, Pixels::Screenshot, false)
+            .await;
+        let summary = checked_summary("click", &reply);
+        assert!(summary.contains("button \"OK\""), "{summary}");
+        assert!(has_image(&reply));
+    }
+
+    #[tokio::test]
+    async fn token_verification_targets_the_snapshot_window_without_changing_action_args() {
+        for native in [false, true] {
+            let mut driver = Driver::new(Fake::<'M'>::default(), Default::default());
+            driver.services.prompt_probe = Some(Arc::new(|target| {
+                assert!(target.window_id.is_none());
+                Ok(())
+            }));
+            if native {
+                register_native(&mut driver.services, Operation::Click, Platform::Macos);
+            } else {
+                driver.services.register_handler(
+                    Operation::Click.definition(Platform::Macos),
+                    |args| async move {
+                        assert!(args.get("window_id").is_none());
+                        action("Clicked element.")
+                    },
+                );
+            }
+            let windows = window_observer(&mut driver.services);
+            let session = Arc::new(driver).session(Default::default());
+            let snap = session.snapshots.rows.publish(42, 88, Payload(vec![1]));
+            let token = crate::element_token::token_for(snap, 0);
+
+            for mut args in [
+                json!({"element_token": token}),
+                json!({"pid": 42, "element_token": token}),
+            ] {
+                let plain = session
+                    .invoke("click", args.clone(), Pixels::Screenshot, false)
+                    .await;
+                assert_ne!(plain.is_error, Some(true), "{plain:?}");
+                assert!(windows.lock().unwrap().is_empty());
+
+                args["include_tree"] = true.into();
+                let reply = session
+                    .invoke("click", args, Pixels::Screenshot, false)
+                    .await;
+                assert_ne!(reply.is_error, Some(true), "{reply:?}");
+                assert_eq!(
+                    windows.lock().unwrap().pop(),
+                    Some(json!({
+                        "pid": 42, "window_id": 88,
+                        "include_screenshot": false, "include_accessibility_tree": true
+                    }))
+                );
+            }
+            if !native {
+                let args = json!({"pid": 43, "element_token": token, "include_tree": true});
+                let reply = session
+                    .invoke("click", args, Pixels::Screenshot, false)
+                    .await;
+                assert_ne!(reply.is_error, Some(true), "{reply:?}");
+                let read = windows.lock().unwrap().pop().unwrap();
+                assert_eq!(read["pid"], 43);
+                assert!(read.get("window_id").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn menu_and_pid_only_input_observe_their_respective_resolved_windows() {
+        let mut wire = Wire::build(Fake::<'M'>::default());
+        register_native(&mut wire, Operation::Menu, Platform::Macos);
+        register_native(&mut wire, Operation::PressKey, Platform::Macos);
+        let windows = window_observer(&mut wire);
+        let reply = wire
             .invoke(
-                "click",
+                "invoke_menu",
                 json!({
-                    "pid": 42,
-                    "window_id": 7,
-                    "x": 10,
-                    "y": 20,
-                    "include_tree": true
+                    "pid": 4, "path": ["File", "Save"], "include_tree": true
                 }),
             )
             .await;
-        assert_ne!(tree_only.is_error, Some(true));
-        let first_obs = win_calls.lock().unwrap()[0].clone();
-        assert_eq!(first_obs["include_screenshot"], false);
-        assert_eq!(first_obs["include_accessibility_tree"], true);
-        assert!(!tree_only
-            .content
-            .iter()
-            .any(|c| matches!(c, Content::Image { .. })));
-        assert!(tree_only.content.iter().any(
-            |c| matches!(c, Content::Text { text, .. } if text.contains("[s00000001:0] button \"OK\""))
-        ));
+        assert_ne!(reply.is_error, Some(true), "{reply:?}");
+        assert_eq!(windows.lock().unwrap()[0]["window_id"], 8_675_434);
 
-        // 2. String scalar coercion: "screenshot_after": "true", "include_tree": "true".
-        let coerced = wire
+        let key = wire
+            .invoke(
+                "press_key",
+                json!({"pid": 4, "key": "return", "include_tree": true}),
+            )
+            .await;
+        assert_ne!(key.is_error, Some(true), "{key:?}");
+        assert_eq!(windows.lock().unwrap()[1]["window_id"], 9);
+        let summary = checked_summary("press_key", &key);
+        assert!(summary.contains("resolved to window 9"), "{summary}");
+        assert!(summary.ends_with(TREE), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn menu_verification_follows_the_window_resolved_after_consent() {
+        use crate::{
+            engine::observe::window::tests::MENU_WINDOW,
+            wire::{ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision},
+        };
+
+        struct SwitchWindow;
+
+        #[async_trait::async_trait]
+        impl ProtectedConsentProvider for SwitchWindow {
+            fn provider_id(&self) -> &'static str {
+                "test.host"
+            }
+
+            async fn request_consent(
+                &self,
+                request: &ConsentRequest,
+            ) -> Result<ProviderDecision, String> {
+                assert_eq!(request.operation, "invoke_menu");
+                MENU_WINDOW.with(|window| window.set(9));
+                Ok(ProviderDecision {
+                    action: ConsentAction::Accept,
+                    request_digest: request.request_digest.clone(),
+                })
+            }
+        }
+
+        let mut wire = Wire::build(Fake::<'M'>::default());
+        wire.provider = Some(Arc::new(SwitchWindow));
+        wire.narrow(&Restrictions::parse("rules: [{tool: invoke_menu, decision: ask}]").unwrap());
+        register_native(&mut wire, Operation::Menu, Platform::Macos);
+        let windows = window_observer(&mut wire);
+        let args = json!({"pid": 4, "path": ["File", "Save"], "include_tree": true});
+        let reply = MENU_WINDOW
+            .scope(
+                std::cell::Cell::new(8_675_434),
+                wire.invoke("invoke_menu", args),
+            )
+            .await;
+        assert!(checked_summary("invoke_menu", &reply).ends_with(TREE));
+        let reads = windows.lock().unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["window_id"], 9);
+    }
+
+    #[tokio::test]
+    async fn window_only_keyboard_verification_requires_a_known_owner() {
+        let (mut wire, _, windows, desktops) = test_wire();
+        register_native(&mut wire, Operation::PressKey, Platform::Linux);
+        let press = |id| {
+            wire.invoke(
+                "press_key",
+                json!({
+                    "window_id": id, "key": "return", "screenshot_after": true
+                }),
+            )
+        };
+        let known = press(9).await;
+        assert_ne!(known.is_error, Some(true), "{known:?}");
+        assert_eq!(windows.lock().unwrap()[0]["pid"], 4);
+        assert_eq!(windows.lock().unwrap()[0]["window_id"], 9);
+
+        let unknown = press(10).await;
+        assert_unavailable(
+            "press_key",
+            &unknown,
+            "could not resolve owning pid for window_id 10",
+        );
+        assert_eq!(windows.lock().unwrap().len(), 1);
+        assert!(desktops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn untargeted_hover_can_observe_only_a_desktop_screenshot() {
+        let (wire, _, windows, desktops) = test_wire();
+        let hover = |tree| {
+            let args = json!({
+                "x": 1, "y": 2, "session": "", "screenshot_after": true, "include_tree": tree
+            });
+            wire.invoke("hover", args)
+        };
+        let screenshot = hover(false).await;
+        assert_ne!(screenshot.is_error, Some(true), "{screenshot:?}");
+        assert!(has_image(&screenshot));
+        let tree = hover(true).await;
+        assert_unavailable(
+            "hover",
+            &tree,
+            "no target window could be resolved for include_tree",
+        );
+        assert_eq!(*desktops.lock().unwrap(), [json!({"display_id":"primary"})]);
+        assert!(windows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn window_observation_requires_read_permission_and_enforceable_exclusions() {
+        for (policy, reason) in [
+            ("allow: [click]", "tool 'get_window_state' denied by policy"),
+            (
+                "excluded_apps: {exclude_pids: [99]}",
+                "cannot guarantee application exclusion",
+            ),
+        ] {
+            let (mut wire, clicks, windows, desktops) = test_wire();
+            wire.narrow(&Restrictions::parse(policy).unwrap());
+            let args = json!({
+                "pid": 4, "window_id": 9, "x": 1, "y": 2,
+                "screenshot_after": true, "include_tree": true
+            });
+            let result = wire.invoke("click", args).await;
+            assert_unavailable("click", &result, reason);
+            assert_eq!(clicks.lock().unwrap().len(), 1);
+            assert!(windows.lock().unwrap().is_empty());
+            assert!(desktops.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_observation_reports_a_filtered_native_reader_refusal() {
+        let mut reader = Wire::build(Fake::<'l'>::default());
+        register_native(&mut reader, Operation::Desktop, Platform::Linux);
+        reader.narrow(&Restrictions::parse("excluded_apps: {exclude_pids: [4]}").unwrap());
+        let reader = Arc::new(reader);
+        let (mut wire, _, windows, _) = test_wire();
+        wire.register_handler(
+            Operation::Desktop.definition(Platform::Linux),
+            move |args| {
+                let reader = reader.clone();
+                async move { reader.invoke("get_desktop_state", args).await }
+            },
+        );
+        let result = wire
+            .invoke("hover", json!({"x": 1, "y": 2, "screenshot_after": true}))
+            .await;
+        assert_unavailable("hover", &result, "Filtered display capture is unavailable");
+        assert!(windows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exclusions_refuse_an_untargeted_action_before_any_observation() {
+        let (mut wire, clicks, windows, desktops) = test_wire();
+        wire.narrow(&Restrictions::parse("excluded_apps: {exclude_pids: [4]}").unwrap());
+        let reply = wire
             .invoke(
                 "click",
                 json!({
-                    "pid": 42,
-                    "window_id": 7,
-                    "x": 10,
-                    "y": 20,
-                    "screenshot_after": "true",
-                    "include_tree": "true"
+                    "scope": "desktop", "x": 1, "y": 2, "screenshot_after": true
                 }),
             )
             .await;
-        assert_ne!(coerced.is_error, Some(true), "{coerced:?}");
-        let second_obs = win_calls.lock().unwrap()[1].clone();
-        assert_eq!(second_obs["include_screenshot"], true);
-        assert_eq!(second_obs["include_accessibility_tree"], true);
-        assert!(coerced
-            .content
-            .iter()
-            .any(|c| matches!(c, Content::Image { .. })));
-        assert!(coerced.content.iter().any(
-            |c| matches!(c, Content::Text { text, .. } if text.contains("[s00000001:0] button \"OK\""))
-        ));
+        assert_eq!(reply.is_error, Some(true));
+        assert_eq!(reply.structured_content.unwrap()["reason"], "app_excluded");
+        assert!(clicks.lock().unwrap().is_empty());
+        assert!(windows.lock().unwrap().is_empty());
+        assert!(desktops.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn locked_screen_withholds_window_and_desktop_observations() {
+        let (mut wire, _, windows, desktops) = test_wire();
+        wire.lock_probe = Some(Arc::new(|scope| {
+            let state = if *scope == LockScope::Capture {
+                LockState::Locked("fixture locked".into())
+            } else {
+                LockState::Unlocked
+            };
+            admit(*scope, &state, None).map_err(crate::os::Refusal::from)
+        }));
+        for args in [
+            json!({"pid":4, "window_id":9, "x":1, "y":2, "screenshot_after":true}),
+            json!({"scope":"desktop", "x":1, "y":2, "screenshot_after":true}),
+        ] {
+            let result = wire.invoke("click", args).await;
+            assert_unavailable("click", &result, "screen_locked");
+        }
+        assert!(windows.lock().unwrap().is_empty());
+        assert!(desktops.lock().unwrap().is_empty());
     }
 }

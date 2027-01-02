@@ -135,26 +135,6 @@ impl TargetResolver {
         if self.token_owner {
             crate::element_token::fill_pid_from_token(args, |args| rows.token_owner(args))?;
         }
-        if args.get("window_id").is_none_or(Value::is_null)
-            && args
-                .get("element_token")
-                .is_some_and(|value| !value.is_null())
-        {
-            if let Some((token_pid, token_wid)) =
-                crate::observations::ReadLog::window_for_token(rows, args)
-            {
-                if token_wid != 0
-                    && args
-                        .get("pid")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|pid| pid == i64::from(token_pid))
-                {
-                    if let Some(object) = args.as_object_mut() {
-                        object.insert("window_id".to_owned(), token_wid.into());
-                    }
-                }
-            }
-        }
         // A windowless desktop-scope action needs no pid window. A desktop-
         // scope action that names a pid still resolves that pid's window (the
         // coordinates are desktop-frame, the target is the window).

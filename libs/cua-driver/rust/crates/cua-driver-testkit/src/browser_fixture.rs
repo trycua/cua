@@ -63,7 +63,10 @@ impl BrowserFixtureServer {
                         let page = Arc::clone(&page);
                         let latest = Arc::clone(&latest_for_worker);
                         let observed = Arc::clone(&observed_for_worker);
-                        thread::spawn(move || handle_connection(stream, &page, &latest, &observed));
+                        let stop = Arc::clone(&stop_for_worker);
+                        thread::spawn(move || {
+                            handle_connection(stream, &page, &latest, &observed, &stop)
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -167,10 +170,12 @@ fn handle_connection(
     page: &[u8],
     latest: &Arc<Mutex<serde_json::Value>>,
     observed: &Arc<Mutex<Vec<serde_json::Value>>>,
+    stop: &AtomicBool,
 ) {
     // BSD accept can preserve the listener's nonblocking flag. The fixture
-    // handler needs a bounded blocking read so it does not close before the
-    // browser has written its request bytes.
+    // handler needs blocking reads so it does not close before the browser has
+    // written its request bytes. The timeout only bounds how long a handler
+    // takes to notice that the server stopped.
     if stream.set_nonblocking(false).is_err() {
         return;
     }
@@ -180,7 +185,8 @@ fn handle_connection(
     let mut body_range = None;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            // The client left without completing a request.
+            Ok(0) => return,
             Ok(n) => request.extend_from_slice(&chunk[..n]),
             Err(error)
                 if matches!(
@@ -188,9 +194,16 @@ fn handle_connection(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                break;
+                // Chromium preconnects sockets before it has a request for
+                // them. Answering an idle one leaves an unsolicited response
+                // that the browser reads as the reply to the next navigation,
+                // so stay silent until a request arrives.
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                continue;
             }
-            Err(_) => break,
+            Err(_) => return,
         }
         if body_range.is_none() {
             body_range = request
@@ -356,5 +369,38 @@ mod tests {
 
         assert!(response.contains("200 OK"));
         assert!(response.contains("delayed-marker"));
+    }
+
+    #[test]
+    fn idle_preconnection_gets_no_response_before_its_request() {
+        let server = BrowserFixtureServer::start("<html><body>preconnect-marker</body></html>");
+        let address = address(server.page_url(), "/fixture");
+        let mut stream = TcpStream::connect(&address).expect("open browser preconnection");
+
+        // Outlast the handler's one-second read timeout.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(1_500)))
+            .expect("bound idle preconnection read");
+        let idle = stream
+            .read(&mut [0u8; 64])
+            .expect_err("idle preconnection must stay open and silent");
+        assert!(
+            matches!(
+                idle.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "{idle}"
+        );
+
+        stream
+            .write_all(format!("GET /fixture HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+            .expect("send request on the idle preconnection");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read response on the idle preconnection");
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("preconnect-marker"));
     }
 }

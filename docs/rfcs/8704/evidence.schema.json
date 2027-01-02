@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Proposed cua/authorizationStatus result, version 1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "status"],
+      "properties": {
+        "version": { "const": 1 },
+        "status": { "enum": ["unsupported", "unavailable"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version", "status", "mode", "manifest", "managed", "user",
+        "ceilings", "runtime", "executable", "generation"
+      ],
+      "properties": {
+        "version": { "const": 1 },
+        "status": { "const": "observed" },
+        "mode": { "enum": ["standard", "bounded", "unrestricted"] },
+        "manifest": { "$ref": "#/$defs/source" },
+        "managed": { "$ref": "#/$defs/source" },
+        "user": { "$ref": "#/$defs/source" },
+        "ceilings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["builtIn", "unrestrictedDisabled", "manifestPhase"],
+          "properties": {
+            "builtIn": { "const": "reviewed_tool_and_risk_map_v1" },
+            "unrestrictedDisabled": { "type": "boolean" },
+            "manifestPhase": { "enum": ["inactive", "active", "expired", "idle_expired"] }
+          }
+        },
+        "runtime": { "$ref": "#/$defs/token" },
+        "executable": { "$ref": "#/$defs/token" },
+        "generation": { "type": "string", "pattern": "^[1-9][0-9]*(?![\\s\\S])" }
+      }
+    }
+  ],
+  "$defs": {
+    "token": { "type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "digest"],
+      "properties": {
+        "state": { "enum": ["valid", "absent", "invalid", "unreadable"] },
+        "digest": {}
+      },
+      "if": { "properties": { "state": { "const": "valid" } } },
+      "then": { "properties": { "digest": { "$ref": "#/$defs/token" } } },
+      "else": { "properties": { "digest": { "type": "null" } } }
+    }
+  }
+}

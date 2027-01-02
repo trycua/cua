@@ -86,6 +86,9 @@ class _SseSession:
         self.session = self.received.split(b"session_id=")[1].split()[0].decode()
         transport = httpx.ASGITransport(app=self.app, client=("192.0.2.9", 1))
         self.http = httpx.AsyncClient(transport=transport, base_url="http://test")
+        # Only `initialize` and `ping` may arrive before initialization.
+        early = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        assert (await self.post(early)).status_code == 400
         assert (await self.post(MCP_INIT_BODY)).status_code == 202
         await self.read_until(lambda: b"serverInfo" in self.received)
         await self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -158,7 +161,7 @@ def test_unread_sse_responses_are_bounded(server_env, public):  # noqa: F811
             # Reading them makes room again.
             await sse.read_until(lambda: sse.received.count(b"event: message") == accepted + 1)
             await asyncio.sleep(0.05)
-            ((_, pending),) = app.sessions.values()
+            (pending,) = [s.pending for s in app.sessions.values()]
             assert pending == set()
             assert (await sse.call(1000)).status_code == 202
 
@@ -179,7 +182,7 @@ def test_sse_accepts_only_what_the_server_answers(server_env, public):  # noqa: 
 
     async def run():
         async with _SseSession(app) as sse:
-            ((_, pending),) = app.sessions.values()
+            (pending,) = [s.pending for s in app.sessions.values()]
             await asyncio.sleep(0.05)
             for body in refused:
                 assert (await sse.post(body)).status_code == 400, body
@@ -218,7 +221,7 @@ def test_a_post_that_fails_after_202_is_not_left_pending(public):
 
     app = public.RequestLimits(accept)
     session = uuid.uuid4().hex
-    app.sessions[session] = ("192.0.2.1", set())
+    app.sessions[session] = public._SseState("192.0.2.1")
     scope = _sse_scope() | {"method": "POST", "path": "/messages/"}
     scope["query_string"] = f"session_id={session}".encode()
     body = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode()
@@ -232,7 +235,7 @@ def test_a_post_that_fails_after_202_is_not_left_pending(public):
 
     with pytest.raises(OSError):
         asyncio.run(app(scope, receive, send))
-    assert app.sessions[session][1] == set()
+    assert app.sessions[session].pending == set()
 
 
 def test_a_stalled_streamable_response_waits_once(server_env, public, monkeypatch):  # noqa: F811

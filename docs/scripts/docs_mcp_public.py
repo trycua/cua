@@ -23,6 +23,7 @@ import time
 from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -90,6 +91,16 @@ def _json_object(data: bytes) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+@dataclass
+class _SseState:
+    """What the limits need to know about one open SSE stream."""
+
+    client: str
+    pending: set = field(default_factory=set)  # unanswered request ids
+    initialize: set = field(default_factory=set)  # those that are `initialize`
+    initialized: bool = False
+
+
 class RequestLimits:
     """ASGI middleware enforcing the HTTP limits above."""
 
@@ -100,8 +111,7 @@ class RequestLimits:
         self.recent: OrderedDict[str, deque] = OrderedDict()
         self.active: Counter[str] = Counter()
         self.streams: Counter[str] = Counter()
-        # SSE session id -> (client holding the stream, unanswered request ids)
-        self.sessions: dict[str, tuple[str, set]] = {}
+        self.sessions: dict[str, _SseState] = {}
 
     def _admit(self, client: str) -> int:
         """Record a request, or return the seconds to wait before retrying."""
@@ -124,9 +134,9 @@ class RequestLimits:
 
         Returns (status to reject with, or 0; function that takes the count back).
         """
-        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
         try:
-            owner, pending = self.sessions[UUID(hex=query["session_id"][-1]).hex]
+            session = self.sessions[UUID(hex=query["session_id"][-1]).hex]
         except (KeyError, ValueError):
             return 404, None
         # The transport's own parser. It would also pass what it rejects, and
@@ -138,29 +148,52 @@ class RequestLimits:
             return 400, None
         if isinstance(message, JSONRPCNotification) and "id" not in (message.model_extra or {}):
             return 0, None
-        if not isinstance(message, JSONRPCRequest) or message.id in pending:
+        if not isinstance(message, JSONRPCRequest) or message.id in session.pending:
             return 400, None
-        queued = sum(len(ids) for client, ids in self.sessions.values() if client == owner)
-        total = sum(len(ids) for _, ids in self.sessions.values())
+        # The MCP SDK never frees a request it refuses for arriving too early.
+        if not session.initialized and message.method not in ("initialize", "ping"):
+            return 400, None
+        queued = sum(len(s.pending) for s in self.sessions.values() if s.client == session.client)
+        total = sum(len(s.pending) for s in self.sessions.values())
         if queued >= MAX_PENDING_PER_CLIENT or total >= MAX_PENDING:
             return 429, None
-        pending.add(message.id)
-        return 0, lambda: pending.discard(message.id)
+        session.pending.add(message.id)
+        if message.method == "initialize":
+            session.initialize.add(message.id)
+
+        def undo() -> None:
+            session.pending.discard(message.id)
+            session.initialize.discard(message.id)
+
+        return 0, undo
+
+    def _answered(self, session_id: str, answer: dict) -> None:
+        """Release the request that has just been written to its stream."""
+        session = self.sessions.get(session_id)
+        if session is None:
+            return
+        request_id = answer.get("id")
+        session.pending.discard(request_id)
+        session.initialize.discard(request_id)
 
     def _sending(self, session_id: str | None, client: str, chunk: bytes):
         """Follow one SSE event about to be written.
 
-        Returns (the stream's session id, id of the request it answers or None).
+        Returns (the stream's session id, the response it carries or None).
         """
         event, _, data = chunk.partition(b"\r\ndata: ")
         if event == b"event: endpoint" and session_id is None:
             # Registered before the caller can learn the id and post to it.
             session_id = UUID(hex=data.strip().rpartition(b"=")[2].decode()).hex
-            self.sessions[session_id] = (client, set())
+            self.sessions[session_id] = _SseState(client)
         elif event == b"event: message":
             message = _json_object(data)
             if message is not None and "method" not in message:
-                return session_id, message.get("id")
+                # Set before the write: the caller may post again as soon as it reads.
+                session = self.sessions.get(session_id)
+                if session and "result" in message and message.get("id") in session.initialize:
+                    session.initialized = True
+                return session_id, message
         return session_id, None
 
     async def __call__(self, scope, receive, send) -> None:
@@ -214,12 +247,12 @@ class RequestLimits:
             # The transport answers 202 only for a message it will process.
             if message["type"] == "http.response.start":
                 accepted = message["status"] == 202
-            answered = None
+            answer = None
             if stream and message["type"] == "http.response.body":
-                session_id, answered = self._sending(session_id, client, message.get("body", b""))
+                session_id, answer = self._sending(session_id, client, message.get("body", b""))
             await bounded_send(message)
-            if answered is not None and session_id in self.sessions:
-                self.sessions[session_id][1].discard(answered)
+            if answer:
+                self._answered(session_id, answer)
 
         self.active[client] += 1
         self.streams[client] += stream
@@ -251,14 +284,16 @@ class RequestLimits:
                 if status:
                     return await reject(status, "Invalid request")
 
-            replayed = False
+            payload = bytes(body)
+            body.clear()
 
             async def replay():
-                nonlocal replayed
-                if replayed:
+                nonlocal payload
+                if payload is None:
                     return await receive()
-                replayed = True
-                return {"type": "http.request", "body": bytes(body), "more_body": False}
+                message = {"type": "http.request", "body": payload, "more_body": False}
+                payload = None  # do not keep a copy for as long as the request runs
+                return message
 
             await self.app(scope, replay, app_send)
             if accepted:

@@ -81,7 +81,13 @@ Bring your own agent and model. Cua provides the computer and automation tools. 
 
 Open-source (MIT) native GUI and browser automation for any agent. Give your agent tools to inspect and operate native desktop apps and browsers on macOS, Windows, and Linux through the CLI, MCP, or typed SDKs. Background delivery lets agents work without moving your pointer or taking focus when the app and platform support it; see [platform support](https://cua.ai/docs/cua-driver/concepts/platform-support) for the boundaries.
 
-**macOS / Linux**
+**macOS (Homebrew)**
+
+```sh
+brew install --cask cuadriver
+```
+
+**macOS (without Homebrew) / Linux**
 
 ```sh
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"

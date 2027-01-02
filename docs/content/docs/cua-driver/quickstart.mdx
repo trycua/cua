@@ -38,8 +38,25 @@ binary for your platform.
 <Tabs items={['macOS', 'Windows', 'Linux']}>
   <Tab value="macOS">
 
-```bash test="cli-shape" id="cua-driver-permissions-grant"
+If you already use [Homebrew](https://brew.sh/), install Cua Driver with the
+[`cuadriver` cask](https://formulae.brew.sh/cask/cuadriver):
+
+```bash skip="host-install"
+brew install --cask cuadriver
+```
+
+Alternatively, use the standalone installer if you do not have Homebrew:
+
+```bash skip="host-install"
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
+```
+
+Use one installation method. See [Update](/cua-driver/guides/operate#update)
+for upgrading or removing a Homebrew installation.
+
+With either installation method, grant the driver permissions:
+
+```bash test="cli-shape" id="cua-driver-permissions-grant"
 cua-driver permissions grant
 ```
 
@@ -150,9 +167,10 @@ any permission or display error `doctor` reports before you go on.
 
 ## 3. Connect your agent
 
-The installer already ran `cua-driver connect`, which connects Claude Code,
-Codex, Cursor and Factory Droid if they are installed. Run it again after you
-install one of them.
+The standalone installer already ran `cua-driver connect`, which connects
+Claude Code, Codex, Cursor and Factory Droid if they are installed. If you
+installed Cua Driver with Homebrew, or after you install another one of those
+agents, run `cua-driver connect` yourself.
 
 To connect every other agent on this computer too, use the [Cua CLI](/cua-cli).
 It adds the `cua-driver` MCP server and installs the skill, which teaches the
@@ -162,14 +180,18 @@ agent to use Cua Driver well:
 cua connect setup --cua-driver
 ```
 
-If you do not have the CLI, this installs it and connects your agents:
+If you do not have the CLI, the combined installer installs it and connects
+your agents. If you installed Cua Driver with Homebrew, skip this installer and
+use `cua-driver connect` or the manual registration below to keep Homebrew
+managing the driver.
 
 ```bash skip="host-install"
 curl -fsSL https://cua.ai/install.sh | sh -s -- --select cua-driver
 ```
 
 Then start a fresh agent session. To register one agent by hand instead, use
-the absolute path that `command -v cua-driver` prints:
+the absolute path that `command -v cua-driver` prints in place of the example
+path below (for example, `/opt/homebrew/bin/cua-driver` on Apple silicon):
 
 <Tabs items={['Claude Code', 'Codex', 'OpenClaw', 'Hermes', 'Other']}>
   <Tab value="Claude Code">

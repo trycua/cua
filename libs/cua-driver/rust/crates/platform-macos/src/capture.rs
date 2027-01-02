@@ -499,15 +499,17 @@ fn has_verified_pixels(image: &RgbaFrame) -> bool {
 /// expires before capture ends.
 pub(crate) fn window_with_description(
     seen: &WindowDescription,
+    seen_at: Instant,
     off_space: bool,
     request: ShotRequest,
     recorder: &ShotRecorder,
 ) -> (ShotRead, Option<WindowDescription>) {
-    capture_window(seen, off_space, request, true, recorder)
+    capture_window(seen, seen_at, off_space, request, true, recorder)
 }
 
 fn capture_window(
     seen: &WindowDescription,
+    seen_at: Instant,
     off_space: bool,
     request: ShotRequest,
     warm_parent: bool,
@@ -569,6 +571,7 @@ fn capture_window(
         |handoff, d| {
             shared_display::try_crop_window(
                 seen,
+                seen_at,
                 off_space,
                 &handoff.root,
                 &handoff.path,
@@ -789,7 +792,7 @@ pub(crate) fn native_image_within(
         deadline: effective_deadline,
         image_only: true,
     };
-    let result = capture_window(seen, off_space, request, false, &ShotRecorder::noop())
+    let result = capture_window(seen, now, off_space, request, false, &ShotRecorder::noop())
         .0
         .shot
         .map(|shot| shot.pixels.image);

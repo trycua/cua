@@ -870,7 +870,8 @@ pub fn map_action(action: &str) -> anyhow::Result<&'static str> {
     })
 }
 
-/// Set AXFocused=true on an element (for pre-focusing before key press).
+/// Ask an element to take the keyboard focus. Success says nothing about where the focus is: read
+/// it back before any key.
 pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
     crate::events::invalidate_focused_ui_element_epoch();
     let err = unsafe { set_bool_attr_true(element_ptr as AXUIElementRef, "AXFocused") };
@@ -905,11 +906,14 @@ pub fn is_element_focused(pid: i32, element_ptr: usize) -> bool {
 /// web content (the Tauri fixture) in a background window it does not name
 /// the DOM control even after the control took focus, so a targeted
 /// background `press_key` was refused although the key would have landed.
-/// Accept the control's own `AXFocused = true` too. A write that AppKit
-/// clobbered reads back `false` either way.
+/// Accept the control's own `AXFocused = true` too, unless the app's focus is
+/// outside the control's page: a page keeps its focused field while the
+/// browser's address bar has the keyboard. A write that AppKit clobbered reads
+/// back `false` either way.
 pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
     is_element_focused(pid, element_ptr)
-        || unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXFocused") } == Some(true)
+        || (unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXFocused") } == Some(true)
+            && !crate::os::clicked_field::app_focus_is_off_page(pid, element_ptr))
 }
 
 fn focus_unconfirmed() -> Refusal {

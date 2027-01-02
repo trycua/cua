@@ -160,7 +160,8 @@ else
     # (#4126), background pixel clicks that land at their point on web
     # content (#5484), background pixel clicks on web popup items
     # (#7696), background pixel clicks that change the page's route
-    # (#7292), and background clicks and keys on web menu buttons (#7664).
+    # (#7292), background clicks and keys on web menu buttons (#7664), and
+    # typing after a page field's click while the address bar had the focus.
     tests+=(
       standalone_browser_native_omnibox_select_all
       standalone_browser_background_web_click_noop
@@ -171,6 +172,7 @@ else
       standalone_browser_background_web_popup_pixel_click
       standalone_browser_background_route_change_click
       standalone_browser_background_web_menu_button
+      standalone_browser_click_moves_typing_off_address_bar
     )
   fi
 fi

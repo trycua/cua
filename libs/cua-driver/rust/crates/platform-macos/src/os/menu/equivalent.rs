@@ -9,6 +9,7 @@ use super::{
     MenuWindowStatus, MENU_ITEM_DISABLED,
 };
 use crate::os::{
+    clicked_field::ClickedField,
     gate::admit_background,
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
     pixel_focus::focus_by_pixel,
@@ -22,6 +23,8 @@ use cua_driver_core::{
     desktop_state::spawn_blocking,
     os::{DeliveryOutcome, FocusClick, Refusal},
 };
+
+use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -301,6 +304,8 @@ pub(crate) struct Subject<'a> {
     pub(crate) point: Option<(f64, f64)>,
     pub(crate) element: Option<&'a RetainedElement>,
     pub(crate) element_index: Option<usize>,
+    /// What was clicked last, when neither an element nor a point is named.
+    pub(crate) clicked: Option<Arc<ClickedField>>,
 }
 
 /// Run the menu item through accessibility, or refuse when macOS keeps it
@@ -344,6 +349,16 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
 async fn focus_subject(subject: &Subject<'_>) -> Result<Option<String>, Refusal> {
     let (pid, wid) = (subject.pid, subject.window_id);
     let element = subject.element;
+    // The window is the app's key window here, so the focus that is read is its own.
+    let settle = move |meant: Arc<ClickedField>| async move {
+        spawn_blocking(move || meant.settle(pid, Some(wid)))
+            .await
+            .map_err(Refusal::task)?
+    };
+    if let Some(clicked) = subject.clicked.clone() {
+        settle(clicked).await?;
+        return Ok(None);
+    }
     let at = match subject.point {
         Some(point) => Some((point, false)),
         None => web_ax_focus_point(pid, wid, element.cloned())
@@ -364,7 +379,8 @@ async fn focus_subject(subject: &Subject<'_>) -> Result<Option<String>, Refusal>
             parent: subject.call,
         };
         let element = element.filter(|_| native);
-        let acted = focus_by_pixel(subject.os, click, false, element).await?;
+        let (acted, meant) = focus_by_pixel(subject.os, click, false, element).await?;
+        settle(meant).await?;
         let (x, y) = point;
         let here = || format!("the element at ({x:.0}, {y:.0})");
         return Ok(acted.then(|| named.unwrap_or_else(here)));

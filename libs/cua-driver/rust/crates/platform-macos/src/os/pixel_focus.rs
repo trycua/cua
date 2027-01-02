@@ -5,13 +5,14 @@
 
 use super::{
     click::link::holds,
+    clicked_field::{focus_is_off_page, takes_text, ClickedField},
     gate::admit_background,
     guarded::{hold_focus, run_input},
     px_frame, text, Native,
 };
 use crate::{
     ax::{
-        bindings::{kAXErrorSuccess, set_bool_attr_true, AXUIElementRef},
+        bindings::{copy_string_attr, kAXErrorSuccess, set_bool_attr_true, AXUIElementRef},
         snapshot::RetainedElement,
     },
     input::ax_actions::{wait_for_ax, watch_window},
@@ -22,20 +23,47 @@ use cua_driver_core::{
     desktop_state::{spawn_blocking, DesktopMode, Dispatch},
     os::{FocusClick, Refusal},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Focus the widget at a point, keeping its selection when it already has the focus. Only
 /// foreground delivery may fall back to a real click. `false`: it had the focus already, and nothing
-/// was sent.
+/// was sent. The focus may not have arrived, so the caller settles the returned target right before
+/// its keys.
 pub(crate) async fn focus_by_pixel(
     os: &Native,
     click: FocusClick<'_>,
     foreground: bool,
     target: Option<&RetainedElement>,
-) -> Result<bool, Refusal> {
+) -> Result<(bool, Arc<ClickedField>), Refusal> {
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
-    let point = click.point;
+    // The focus is checked where the click lands. Without a scale the click refuses.
+    let scale = if click.native {
+        1.0
+    } else {
+        os.screenshot_scale(&click.call(foreground), pid, window_id)
+            .unwrap_or(1.0)
+    };
+    let point = (click.point.0 * scale, click.point.1 * scale);
+    let element = target.cloned();
+    let meant = spawn_blocking(move || match element {
+        Some(element) => {
+            let role = element
+                .ax()
+                .map(|ax| unsafe { copy_string_attr(**ax, "AXRole") });
+            let role = role.flatten().unwrap_or_default();
+            let web = text::target_in_web_area(pid, Some(element.as_ptr()), window_id);
+            ClickedField::before_click(pid, &element, takes_text(&role, web), web)
+        }
+        None => {
+            let screen = screen_point(window_id, point);
+            ClickedField::before_typing_at(pid, window_id, point, screen)
+        }
+    });
+    let meant = Arc::new(meant.await.map_err(Refusal::task)?);
     let focused = |after| check_focus(pid, window_id, point, target, foreground, after);
     let background = window_id.filter(|_| !foreground);
     if let (Some(wid), Some(element)) = (background, target) {
@@ -54,7 +82,7 @@ pub(crate) async fn focus_by_pixel(
         if let (Some(wid), None) = (background, target) {
             admit_background(pid, wid, None, BackgroundAction::WindowPointer).await?;
         }
-        return Ok(false);
+        return Ok((false, meant));
     }
 
     let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
@@ -82,19 +110,19 @@ pub(crate) async fn focus_by_pixel(
         .await
         .unwrap_or(false);
         if (ax_written && focused(true).await) || !foreground {
-            return Ok(true);
+            return Ok((true, meant));
         }
     } else if !foreground || !DesktopMode::foreground() {
         // A successful AX write alone cannot confirm renderer focus.
         match click.send(os, false).await {
-            Ok(()) if focused(true).await || !foreground => return Ok(true),
+            Ok(()) if focused(true).await || !foreground => return Ok((true, meant)),
             Err(refusal) if !foreground => return Err(refusal),
             _ => {}
         }
     }
     click.send(os, true).await?;
     focused(true).await;
-    Ok(true)
+    Ok((true, meant))
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -162,7 +190,7 @@ async fn await_focus(until: Instant, mut read: impl FnMut() -> bool + Send + 'st
 /// Whether `target_ptr` or a descendant holds `pid`'s keyboard focus. `require_window` rejects
 /// focus in another window. In front (`require_app_focus`) only the app's `AXFocusedUIElement`
 /// counts; behind, the element's own `AXFocused` does too, since WebKit leaves an inactive DOM
-/// control out.
+/// control out. A focus outside the element's page disproves that.
 pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
     pid: i32,
     window_id: Option<u32>,
@@ -189,33 +217,40 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
     !require_app_focus
         && in_window(target)
         && crate::ax::bindings::copy_bool_attr(target, "AXFocused") == Some(true)
+        && !focused
+            .as_ref()
+            .is_some_and(|focused| focus_is_off_page(focused, target))
+}
+
+/// Where a pixel of the window is on the screen. Without a window it is a screen point already.
+fn screen_point(window_id: Option<u32>, (x, y): (f64, f64)) -> Option<(f64, f64)> {
+    let Some(wid) = window_id else {
+        return Some((x, y));
+    };
+    let frame = px_frame::resolve_window_px_frame(wid).ok()?;
+    Some(frame.to_screen(x, y).0)
 }
 
 /// Whether the focused element holds the focus at a window-local pixel (see [`focus_holds_pixel`]),
 /// with `require_window` in that exact window. What can't be proven is `false`.
-fn focused_element_holds_point(
+pub(super) fn focused_element_holds_point(
     pid: i32,
     window_id: Option<u32>,
-    (x, y): (f64, f64),
+    point: (f64, f64),
     require_window: bool,
 ) -> bool {
     use crate::ax::bindings::{
-        copy_bool_attr, copy_string_attr, element_at_screen_position, element_screen_rect,
-        focused_element_of_pid, Ax,
+        copy_bool_attr, element_at_screen_position, element_screen_rect, focused_element_of_pid, Ax,
     };
     use crate::ax::tree::is_web_content_role;
-    let Some(wid) = window_id else {
+    let Some((screen_x, screen_y)) = screen_point(window_id, point) else {
         return false;
     };
-    let Ok(frame) = px_frame::resolve_window_px_frame(wid) else {
-        return false;
-    };
-    let ((screen_x, screen_y), _) = frame.to_screen(x, y);
     unsafe {
         let in_window = |element: &Ax| {
             !require_window
                 || crate::ax::exact_target::element_window_id(**element)
-                    .is_some_and(|window| window.is(wid))
+                    .is_some_and(|window| window_id.is_some_and(|wid| window.is(wid)))
         };
         let Some(focused) = focused_element_of_pid(pid).filter(in_window) else {
             return false;
@@ -225,8 +260,9 @@ fn focused_element_holds_point(
         let hit = hit.as_ref();
         let focused_within_hit =
             hit.is_some_and(|hit| crate::ax::bindings::is_self_or_ancestor(*focused, **hit));
-        let hit_reports_focus =
-            hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
+        let hit_reports_focus = hit.is_some_and(|hit| {
+            copy_bool_attr(**hit, "AXFocused") == Some(true) && !focus_is_off_page(&focused, **hit)
+        });
         let hit_is_web_document = (focused_within_hit || hit_reports_focus)
             && hit
                 .and_then(|hit| copy_string_attr(**hit, "AXRole"))

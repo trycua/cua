@@ -5,6 +5,7 @@
 //! any other key to the process while the window is its key window.
 
 use super::{
+    clicked_field::{ClickedField, KeyUse},
     cursor::{position_desktop_keyboard_cursor, position_keyboard_cursor_with_bounds},
     event_transport,
     foreground::{Front, Guard},
@@ -697,6 +698,8 @@ pub(crate) struct KeyAim {
     /// The exact window as its app's key window.
     scope: Option<WindowKeyScope>,
     under_lock: bool,
+    /// What the key is meant for when no element is named: the x,y, or else the last click.
+    clicked: Option<Arc<ClickedField>>,
     steps: Steps,
     _cache_guard: InvalidateWindowCacheGuard,
 }
@@ -708,6 +711,21 @@ impl Native {
         if input.desktop {
             return self.key_screen(input).await;
         }
+        let (_, window, element) = self.target(&input)?;
+        let (session, pid) = (input.call.session().map(str::to_owned), input.pid as i32);
+        let usage = KeyUse::of(&input.action.key, &input.action.modifiers);
+        let addressed = input.point.is_some() || element.is_some();
+        let sent = self.send_window_key(input).await?;
+        let (clicked, session) = (&self.state.clicked, session.as_deref());
+        if addressed {
+            clicked.addressed(session, pid, window, element.as_ref());
+        } else if usage != KeyUse::Edits {
+            clicked.clicked(session, pid, window, None);
+        }
+        Ok(sent)
+    }
+
+    async fn send_window_key(&self, input: Input<Self, Key>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::key_aim, Self::key_show).await?;
         // The menu route places focus after it makes the window key.
         if act.aim.menu.is_none() {
@@ -722,6 +740,7 @@ impl Native {
 
     async fn key_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
         let _cache_guard = InvalidateWindowCacheGuard::new();
+        self.state.clicked.screen_used(input.call.session());
         let mut steps = started_steps(&input);
         position_desktop_keyboard_cursor(&self.state, &input.call).await;
         let (prompt, Key { key, modifiers, .. }) = (input.call.prompt, input.action);
@@ -768,6 +787,11 @@ impl Native {
         {
             return Err(KeyForwarder::ScreenSharing.refusal());
         }
+        let usage = KeyUse::of(&key, &modifiers);
+        let session = input.call.session();
+        let clicked = (element.is_none() && input.point.is_none() && usage != KeyUse::App)
+            .then(|| self.state.clicked.get(session, pid, window))
+            .flatten();
         let mut aim = KeyAim {
             window,
             element_index,
@@ -779,6 +803,7 @@ impl Native {
             snapshot: ActionWindowSnapshot::default(),
             scope: None,
             under_lock: false,
+            clicked,
             steps: started_steps(input),
             _cache_guard,
         };
@@ -849,6 +874,7 @@ impl Native {
             point: input.point,
             element: aim.element.as_ref(),
             element_index: aim.element_index,
+            clicked: aim.clicked.clone(),
         };
         let ran = equivalent::run(item, subject).await;
         aim.steps.add("menu_equiv_ms", started);
@@ -884,31 +910,52 @@ impl Native {
         let (pid, prompt) = (input.pid as i32, input.call.prompt);
         let element = aim.element.as_ref().map(RetainedElement::as_ptr);
         let modifiers: Vec<&str> = aim.modifiers.iter().map(String::as_str).collect();
+        let meant = Meant {
+            pid,
+            window: aim.window,
+            element,
+            clicked: aim.clicked.as_deref(),
+        };
+        // The oracle reads the field that gets the key.
+        meant.settle()?;
+        let met = Cell::new(false);
         let confirmed = dispatch_with_ax_oracle(pid, aim.window, element, None, || {
             front.send(|| {
-                with_key_focus(pid, element, || {
-                    press_key_bare_global(prompt, pid, &aim.key, &modifiers)
-                })
+                met.set(meant.settle()?);
+                press_key_bare_global(prompt, pid, &aim.key, &modifiers)
             })
         });
-        let confirmed = confirmed.map_err(lost)?;
+        let confirmed = confirmed.map_err(lost)? && met.get();
         Ok(pressed(confirmed, input.call.delivery, false))
     }
 }
 
-/// Send once the element, if there is one, holds the keyboard focus.
-fn with_key_focus(
+/// What one key is meant for.
+struct Meant<'a> {
     pid: i32,
+    window: Option<u32>,
     element: Option<usize>,
-    send: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    ax_actions::with_confirmed_key_focus(
-        pid,
-        element,
-        ax_actions::focus_element,
-        |target| ax_actions::element_has_keyboard_focus(pid, target),
-        send,
-    )
+    clicked: Option<&'a ClickedField>,
+}
+
+impl Meant<'_> {
+    /// Prove right before the key that it goes there. `false`: it may act on another control, so
+    /// what that shows confirms nothing.
+    fn settle(&self) -> Result<bool, Refusal> {
+        let (pid, element) = (self.pid, self.element);
+        ax_actions::with_confirmed_key_focus(
+            pid,
+            element,
+            ax_actions::focus_element,
+            |target| ax_actions::element_has_keyboard_focus(pid, target),
+            || Ok(()),
+        )
+        .map_err(lost)?;
+        self.clicked.map_or(Ok(true), |clicked| {
+            let focus = clicked.settle(pid, self.window)?;
+            Ok(clicked.is_met_by(focus))
+        })
+    }
 }
 
 impl KeyAim {
@@ -1178,7 +1225,8 @@ impl KeyAim {
         if focused.is_err() {
             self.release_scope().await;
         }
-        focused.map(drop)
+        self.clicked = Some(focused?.1);
+        Ok(())
     }
 
     /// Show a named session's cursor on the element, at its remembered place,
@@ -1229,7 +1277,12 @@ impl KeyAim {
         self.steps.add("watch_snap_ms", started);
         let (snapshot, prior_front, watch) = watched.map_err(Refusal::task)?;
         let on_screen = snapshot.on_screen().clone();
-        let reuse = !foreground && input.point.is_none() && !under_lock && self.element.is_none();
+        let clicked = self.clicked.take();
+        let reuse = !foreground
+            && input.point.is_none()
+            && !under_lock
+            && self.element.is_none()
+            && clicked.is_none();
         let seen = window.filter(|_| reuse);
         let seen_window = seen.and_then(|_| snapshot.cached_focused_window_with_epoch());
         let seen_element =
@@ -1254,6 +1307,16 @@ impl KeyAim {
                 }
                 return Ok(false);
             }
+            let meant = Meant {
+                pid,
+                window,
+                element,
+                clicked: clicked.as_deref(),
+            };
+            // The oracle reads the field that gets the key.
+            if clicked.is_some() {
+                meant.settle()?;
+            }
             // What was read of the focus counts only if nothing moved since.
             let now = desktop().snapshot();
             let observer = u32::try_from(pid)
@@ -1266,17 +1329,18 @@ impl KeyAim {
             });
             let seen_window = seen_window
                 .and_then(|(seen, epoch)| (now.connected && now.epoch == epoch).then_some(seen));
-            dispatch_with_ax_oracle(pid, window, element, seen_element, || {
-                with_key_focus(pid, element, || {
-                    let Some(wid) = window.filter(|_| !foreground && !locked) else {
-                        return press_key(pid, &key, &modifiers);
-                    };
-                    match PanelRoute::find_with_focused(pid, window, true, seen_window) {
-                        Some(route) => press_in_panel(&route, (pid, wid), &key, &modifiers),
-                        None => press_key_direct(pid, &key, &modifiers),
-                    }
-                })
-            })
+            let met = Cell::new(false);
+            let confirmed = dispatch_with_ax_oracle(pid, window, element, seen_element, || {
+                met.set(meant.settle()?);
+                let Some(wid) = window.filter(|_| !foreground && !locked) else {
+                    return press_key(pid, &key, &modifiers);
+                };
+                match PanelRoute::find_with_focused(pid, window, true, seen_window) {
+                    Some(route) => press_in_panel(&route, (pid, wid), &key, &modifiers),
+                    None => press_key_direct(pid, &key, &modifiers),
+                }
+            })?;
+            Ok(confirmed && met.get())
         };
         let (pressed_key, changes, guarded) = run_guarded_with_snapshot(
             (!foreground).then_some(pid),

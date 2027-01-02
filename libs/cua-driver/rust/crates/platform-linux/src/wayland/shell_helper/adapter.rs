@@ -11,6 +11,7 @@ use crate::wayland::capture::surface_identity_unproven;
 use crate::wayland::compositor::{
     focus_pair, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
 };
+use anyhow::Context as _;
 
 /// Shell reports focus before the client has it; input that follows waits.
 const ACTIVATION_SETTLE: Duration = Duration::from_millis(60);
@@ -63,7 +64,13 @@ impl WaylandCompositor for Adapter {
         focus_pair(
             req,
             target,
-            |deadline| prior_focus_for_restore(trusted_focus(deadline)?, target),
+            |deadline| {
+                let prior = trusted_focus(deadline)?;
+                prior
+                    .and_then(|(pid, id)| pid.map(|pid| (pid, id)))
+                    .map(Some)
+                    .context("foreground_unavailable: the compositor exposes no restorable prior focus, so nothing was focused")
+            },
             trusted_focus_window,
         )
     }
@@ -125,25 +132,6 @@ fn display_capture(
 ) -> Option<anyhow::Result<RgbaFrame>> {
     available
         .then(|| capture().ok_or_else(|| anyhow::anyhow!("GNOME compositor helper capture failed")))
-}
-
-/// Resolve the prior focus target to restore after a temporary foreground
-/// action. When no window currently holds focus (`None`, e.g. GNOME Shell is in
-/// Overview or every window is unfocused), `Ok(None)` lets `focus_pair` focus
-/// `target` with nothing to restore afterwards. Only a currently focused
-/// foreign window without an attributable PID refuses fail-closed.
-fn prior_focus_for_restore(
-    prior: Option<(Option<u32>, u64)>,
-    target: cua_driver_core::desktop_state::Window,
-) -> anyhow::Result<Option<(u32, u64)>> {
-    match prior {
-        None => Ok(None),
-        Some((Some(pid), id)) => Ok(Some((pid, id))),
-        Some((None, id)) if id == target.id => Ok(Some((target.pid, id))),
-        Some((None, _)) => Err(anyhow::anyhow!(
-            "foreground_unavailable: the compositor exposes no restorable prior focus, so nothing was focused"
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -208,20 +196,5 @@ mod tests {
         });
         assert!(result.is_none());
         assert!(!called.get());
-    }
-
-    #[test]
-    fn prior_focus_allows_unfocused_desktop_and_refuses_unattributed_foreign_window() {
-        let target = cua_driver_core::desktop_state::Window { pid: 100, id: 20 };
-        assert_eq!(prior_focus_for_restore(None, target).unwrap(), None);
-        assert_eq!(
-            prior_focus_for_restore(Some((Some(200), 21)), target).unwrap(),
-            Some((200, 21))
-        );
-        assert_eq!(
-            prior_focus_for_restore(Some((None, 20)), target).unwrap(),
-            Some((100, 20))
-        );
-        assert!(prior_focus_for_restore(Some((None, 99)), target).is_err());
     }
 }

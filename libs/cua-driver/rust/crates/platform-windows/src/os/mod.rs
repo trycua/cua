@@ -176,7 +176,15 @@ impl Os for Native {
         observe::walk(window, walk)
     }
     fn capture_window(&self, window: &observe::Window, _request: ShotRequest) -> ShotRead {
-        observe::capture(window).into()
+        observe::capture(window, false).into()
+    }
+    fn capture_isolated_window(
+        &self,
+        window: &observe::Window,
+        _: ShotRequest,
+        _: &cua_driver_core::os::ShotRecorder,
+    ) -> ShotRead {
+        observe::capture(window, true).into()
     }
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         Ok(observe::facts(window))
@@ -195,9 +203,8 @@ impl Os for Native {
         if crate::win32::window_owner_pid(hwnd) != Some(target.pid.0) {
             return Err(Refusal::failed("The captured window changed owners."));
         }
-        Ok(crate::capture::screenshot_window_image_with_source(hwnd)?
-            .0
-            .dimensions()?)
+        let (image, ..) = crate::capture::screenshot_window_image_with_source(hwnd, false)?;
+        Ok(image.dimensions()?)
     }
     fn capture_display(&self, display_id: Option<&str>, _cap: u32) -> Result<RawDesktop, Refusal> {
         screen::capture_display(display_id, None)

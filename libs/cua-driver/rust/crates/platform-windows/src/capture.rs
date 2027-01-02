@@ -14,10 +14,8 @@
 //! of being composed into the window's DWM redirection surface. DWM keeps only
 //! the last composed copy, so PrintWindow (and a BitBlt from the window DC)
 //! can return a stale frame while the display keeps updating. Windows that
-//! fully cover a monitor are therefore captured from the real display image
-//! through DXGI Desktop Duplication first ([`crate::dxgi_duplication`]); the
-//! PrintWindow / WGC / BitBlt ladder below still covers every other window,
-//! and every failure of the duplication path.
+//! fully cover a monitor therefore use DXGI Desktop Duplication when screen
+//! pixels are allowed. Window-only reads must use WGC or refuse.
 //!
 //! ## UWP / DirectComposition fallback (CUA-542)
 //!
@@ -46,7 +44,7 @@ use anyhow::{bail, Result};
 use cua_driver_core::image_utils::RgbaFrame;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC,
@@ -475,15 +473,19 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
 /// user / LLM should attach an explicit warning. See `target_is_obscured`
 /// for the sampling heuristic.
 pub(crate) fn screenshot_window_image_with_occlusion(hwnd: u64) -> Result<(RgbaFrame, bool)> {
-    let (image, source, _) = screenshot_window_mapped(hwnd)?;
+    let (image, source, _) = screenshot_window_mapped(hwnd, false)?;
     Ok((image, source.occluded()))
 }
 
 /// Capture native window pixels and their source geometry.
 pub(crate) fn screenshot_window_image_with_source(
     hwnd: u64,
+    isolated: bool,
 ) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
-    let (image, source, geometry) = screenshot_window_mapped(hwnd)?;
+    let (image, source, geometry) = screenshot_window_mapped(hwnd, isolated)?;
+    if isolated && source.composited() {
+        bail!("Cannot isolate the requested window from overlapping surfaces");
+    }
     if source.occluded() {
         bail!(
             "cannot capture occluded window 0x{hwnd:x}: screen-region fallback \
@@ -501,7 +503,7 @@ pub(crate) fn screenshot_window_click_target(
     screen_x: i32,
     screen_y: i32,
 ) -> Option<(RgbaFrame, f64, f64)> {
-    let (image, source, geometry) = screenshot_window_mapped(hwnd).ok()?;
+    let (image, source, geometry) = screenshot_window_mapped(hwnd, false).ok()?;
     if source.occluded() {
         return None;
     }
@@ -511,7 +513,19 @@ pub(crate) fn screenshot_window_click_target(
 
 fn screenshot_window_mapped(
     hwnd: u64,
+    isolated: bool,
 ) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
+    let target = HWND(hwnd as *mut _);
+    if crate::input::window_is_iconic(hwnd) {
+        bail!(
+            "cannot capture minimized window 0x{hwnd:x}: it has no \
+             rendered content. Call bring_to_front with this window_id to \
+             restore it first. The PrintWindow GDI path and the screen-region \
+             BitBlt fallback both return an all-black bitmap for iconic \
+             windows."
+        );
+    }
+
     // Issue #5783: `WS_EX_LAYERED` windows (the Wails floating ball is one)
     // are not drawn through the ordinary GDI window surface. Calling
     // PrintWindow on them drives the compositor into a path that kills the
@@ -523,18 +537,30 @@ fn screenshot_window_mapped(
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
         };
-        let target = HWND(hwnd as *mut _);
         (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0) != 0
     };
 
-    let primary_error = if layered {
+    let fullscreen = if layered {
+        Ok(None)
+    } else {
+        unsafe { fullscreen_geometry(target) }
+    };
+    // A flip-model swap chain can leave a stale, nonblack GDI bitmap.
+    // Only use GDI for isolated reads when the window is known to be windowed.
+    let primary_error = if layered || (isolated && !matches!(fullscreen, Ok(None))) {
         None
     } else {
+        if let Ok(Some((rect, frame))) = fullscreen {
+            if let Some(pixels) = unsafe { screenshot_via_dxgi_duplication(target, rect, frame) } {
+                return Ok((
+                    RgbaFrame::from_bgra(pixels, frame.width as u32, frame.height as u32)?,
+                    CaptureSource::Screen { occluded: false },
+                    Some(frame),
+                ));
+            }
+        }
         match unsafe { screenshot_window_image_with_occlusion_unsafe(hwnd) } {
             Ok(capture) => return Ok(capture),
-            Err(primary_error) if primary_error.to_string().contains("minimized window") => {
-                return Err(primary_error);
-            }
             Err(primary_error) => Some(primary_error),
         }
     };
@@ -551,12 +577,12 @@ fn screenshot_window_mapped(
                 CaptureSource::Window,
                 Some(geometry),
             )),
+            Err(wgc_error) if isolated => Err(wgc_error),
             Err(wgc_error) => {
                 // Headless/virtualized Windows sessions can expose DWM but
                 // no WGC-compatible hardware device. Once a window is
                 // visible, a desktop-region crop remains a truthful final
                 // fallback; report whether another window covered it.
-                let target = HWND(hwnd as *mut _);
                 let occluded = unsafe { target_is_obscured(target) };
                 match unsafe { screenshot_via_screen_region(target) } {
                     Ok((pixels, width, height, geometry)) => Ok((
@@ -580,6 +606,17 @@ fn screenshot_window_mapped(
     }
 }
 
+unsafe fn fullscreen_geometry(hwnd: HWND) -> Result<Option<(RECT, FrameGeometry)>> {
+    let (window, dwm) = window_geometry(hwnd)?;
+    let rect = RECT {
+        left: window.left,
+        top: window.top,
+        right: window.left + window.width,
+        bottom: window.top + window.height,
+    };
+    Ok(covers_its_monitor(hwnd, rect)?.then_some((rect, window.cropped(dwm))))
+}
+
 /// Capture a window that fully covers one monitor straight from the display
 /// output via DXGI Desktop Duplication.
 ///
@@ -597,21 +634,10 @@ fn screenshot_window_mapped(
 /// PrintWindow / WGC / BitBlt ladder for every other case.
 unsafe fn screenshot_via_dxgi_duplication(
     hwnd: HWND,
-) -> Option<(Vec<u8>, i32, i32, FrameGeometry)> {
+    window_rect: RECT,
+    frame: FrameGeometry,
+) -> Option<Vec<u8>> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
-    use windows::Win32::Foundation::RECT;
-
-    let (window, dwm) = window_geometry(hwnd).ok()?;
-    let frame = window.cropped(dwm);
-    let window_rect = RECT {
-        left: window.left,
-        top: window.top,
-        right: window.left + window.width,
-        bottom: window.top + window.height,
-    };
-    if !covers_its_monitor(hwnd, window_rect) {
-        return None;
-    }
     let captured = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |overlay| {
         let excluded = overlay.is_some();
         if !duplication_shows_target(hwnd, frame, excluded) {
@@ -652,7 +678,7 @@ unsafe fn screenshot_via_dxgi_duplication(
         frame.width,
         frame.height
     );
-    Some((pixels, frame.width, frame.height, frame))
+    Some(pixels)
 }
 
 /// Cut `frame` (screen coordinates) out of a tightly packed BGRA image of
@@ -727,7 +753,7 @@ unsafe fn duplication_shows_target(
 
 /// True when `window_rect` covers the whole monitor nearest `hwnd`, the only
 /// shape duplication can serve, so other windows skip the overlay exclusion.
-unsafe fn covers_its_monitor(hwnd: HWND, window_rect: windows::Win32::Foundation::RECT) -> bool {
+unsafe fn covers_its_monitor(hwnd: HWND, window_rect: RECT) -> Result<bool> {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -736,8 +762,11 @@ unsafe fn covers_its_monitor(hwnd: HWND, window_rect: windows::Win32::Foundation
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
-        && crate::dxgi_duplication::rect_covers(window_rect, info.rcMonitor)
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
+    Ok(crate::dxgi_duplication::rect_covers(
+        window_rect,
+        info.rcMonitor,
+    ))
 }
 
 /// False for a layered or DirectComposition (no redirection bitmap) window, or
@@ -1011,47 +1040,10 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     hwnd: u64,
 ) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     let hwnd_raw = hwnd;
     let hwnd = HWND(hwnd as *mut _);
-
-    // Bail loudly on minimized (iconic) windows BEFORE attempting any
-    // capture path. On Windows, `GetWindowRect` on an iconic HWND returns
-    // the off-screen "iconic position" (typically `(-32000, -32000,
-    // -31840, -31972)` i.e. w=160, h=28, both positive) and `PrintWindow`
-    // paints nothing into the bitmap. The result is a heavily-compressed
-    // all-black ~28x160 PNG (~300 bytes) that an upstream agent can't tell
-    // apart from a real "blank screen" capture — wasting model turns
-    // retrying against a window that's literally minimized to the taskbar.
-    //
-    // The WGC sibling path at `wgc.rs:58` already short-circuits this case;
-    // the GDI/PrintWindow fallback below + the screen-region BitBlt fallback
-    // both happily produced the degenerate PNG. Guarding here covers both
-    // and matches the WGC error shape so callers can `list_windows` and
-    // restore the window before retrying.
-    if IsIconic(hwnd).as_bool() {
-        bail!(
-            "cannot capture minimized window 0x{hwnd_raw:x}: it has no \
-             rendered content. Call bring_to_front with this window_id to \
-             restore it first. The PrintWindow GDI path and the screen-region \
-             BitBlt fallback both return an all-black bitmap for iconic \
-             windows."
-        );
-    }
-
-    // A fullscreen, flip-model Direct3D window (games) bypasses DWM
-    // composition: it is scanned out directly by the display controller, so
-    // DWM's copy of the window stays frozen at the last composed frame.
-    // PrintWindow and a BitBlt from the window DC then return that stale frame
-    // while the screen keeps updating. Capture the real display image first.
-    if let Some((pixels, w, h, geometry)) = screenshot_via_dxgi_duplication(hwnd) {
-        return Ok((
-            RgbaFrame::from_bgra(pixels, w as u32, h as u32)?,
-            CaptureSource::Screen { occluded: false },
-            Some(geometry),
-        ));
-    }
 
     // CUA-542 routing: for known XAML / WinUI3 / UWP targets, the
     // PrintWindow GDI path returns black (DirectComposition isn't in

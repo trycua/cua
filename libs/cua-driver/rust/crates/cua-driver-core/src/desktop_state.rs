@@ -262,6 +262,13 @@ impl Dispatch {
         Self::with_frame_sink(FrameSink::Window, read).await
     }
 
+    /// The live adapter rejects screen crops in background mode. Ordinary
+    /// screenshot callers can still accept a frame marked as composited.
+    #[doc(hidden)]
+    pub fn background_window_frame() -> bool {
+        !DesktopMode::foreground() && matches!(Self::frame_sink(), Some(FrameSink::Window(_)))
+    }
+
     /// The display-only equivalent for a live desktop consumer. A window
     /// frame can never satisfy a desktop request, or the other way around.
     #[doc(hidden)]
@@ -347,6 +354,28 @@ pub fn spawn_blocking<T: Send + 'static>(
 mod frame_tests {
     use super::{spawn_blocking, Dispatch, DisplayFrameHandoff, WindowFrameHandoff};
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn only_background_live_window_reads_require_window_pixels() {
+        use super::DesktopMode;
+
+        let native = || async {
+            spawn_blocking(Dispatch::background_window_frame)
+                .await
+                .unwrap()
+        };
+        for mode in [DesktopMode::Background, DesktopMode::Foreground] {
+            mode.scope(async {
+                assert!(!native().await);
+                assert!(!Dispatch::with_binary_screenshot(native()).await.0);
+                assert_eq!(
+                    Dispatch::with_window_frame(native()).await.0,
+                    mode == DesktopMode::Background
+                );
+            })
+            .await;
+        }
+    }
 
     #[tokio::test]
     async fn overlapping_window_reads_have_private_single_use_result_slots() {

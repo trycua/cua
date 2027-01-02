@@ -245,6 +245,9 @@ fn window_image(
     foreground: bool,
 ) -> Result<LiveFrame> {
     check_surface(window, data, foreground)?;
+    if !foreground && frame.is_none() && data["screenshot_error"]["code"] == "capture_unavailable" {
+        anyhow::bail!("a window-only capture is unavailable");
+    }
     frame.cloned().context("no unique frame")
 }
 
@@ -1819,6 +1822,13 @@ mod tests {
     fn screen_crops_need_foreground_and_never_bypass_a_modal() {
         let image = shared_frame();
         let shot = Some(&image);
+        let failed = json!({"screenshot_error":{"code":"capture_unavailable"}});
+        assert_eq!(
+            window_image(1, None, &failed, false)
+                .unwrap_err()
+                .to_string(),
+            "a window-only capture is unavailable"
+        );
         let data = json!({"screenshot_composited":true});
         assert_eq!(
             window_image(1, shot, &data, false).unwrap_err().to_string(),

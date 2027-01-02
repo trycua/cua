@@ -106,12 +106,16 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
 
 /// A minimized window has nothing to capture, and the error says so: the
 /// caller restores it instead of retrying (#1973).
-pub(crate) fn capture(window: &Window) -> Result<WindowShot, Refusal> {
+pub(crate) fn capture(window: &Window, filtered: bool) -> Result<WindowShot, Refusal> {
     let hwnd = window.target.window.0;
-    let read = capture::screenshot_window_image_with_source(hwnd);
+    let isolated = filtered || cua_driver_core::desktop_state::Dispatch::background_window_frame();
+    let read = capture::screenshot_window_image_with_source(hwnd, isolated);
     let (image, source, crop) = read.map_err(|error| {
         let code = if input::window_is_iconic(hwnd) {
             RefusalCode::WindowMinimized
+        } else if filtered {
+            return cua_driver_core::CaptureFilter::unavailable(error.to_string())
+                .target(window.target.pid.0, hwnd);
         } else {
             RefusalCode::CaptureUnavailable
         };

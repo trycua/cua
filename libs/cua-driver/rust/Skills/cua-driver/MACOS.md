@@ -812,9 +812,12 @@ mouse events (LibreOffice) refuse the background drag with
 `background_unavailable` before anything is sent.
 
 A foreground window-scoped **pixel** `click` (`x`/`y` with `window_id`) is delivered like a desktop-scope click, not through the per-pid path: Cua Driver
-activates the exact window (refusing with `foreground_unavailable` when that
-window never becomes focused), moves the hardware pointer to the mapped
-screen point, and posts through the HID event tap. The pointer stays at the
+activates the exact window and waits until its app is active and the window is
+on top at the point, moves the hardware pointer to the mapped screen point, and
+posts through the HID event tap. It refuses before the press with
+`foreground_unavailable` when the window never takes the focus or its app never
+becomes active, and with `target_occluded` when another window stays over the
+point. The pointer stays at the
 target afterward, matching Windows `SendInput` and X11 XTest foreground
 clicks, and the prior frontmost app is restored. The result reports
 `route: "global_input"` and says the pointer moved.

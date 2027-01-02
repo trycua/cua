@@ -156,6 +156,11 @@ desktop state outside the repo-local fixtures:
   verification, plus the window-only foreground chord delivered while Finder
   holds the front or while a sibling document holds the keyboard focus.
   Requires a logged-in GUI session and Accessibility permission.
+- `installed_app_system_settings_macos_test.rs`: clicks and scrolls by position in
+  the live System Settings Desktop & Dock pane, which an app extension draws.
+  Fresh snapshots are the oracle, and the one touched switch is put back.
+  Requires a logged-in GUI session, Accessibility and Screen Recording
+  permission, and an English UI.
 - `screen_sharing_macos_test.rs`: foreground `type_text` into a minimized
   Apple Screen Sharing window while a sibling connection of the same pid stays
   open and Finder holds the front. Two in-test VNC servers are the oracle for

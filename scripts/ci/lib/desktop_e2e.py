@@ -25,6 +25,7 @@ cross_platform_behavior_test
 MAC_NATIVE = """
 harness_appkit_test harness_swiftui_test installed_app_launch_macos_test
 installed_app_textedit_macos_test installed_app_calculator_macos_test
+installed_app_system_settings_macos_test
 screen_sharing_macos_test bring_to_front_macos_test frontmost_app_macos_test
 tk_pointer_click_macos_test java_awt_click_macos_test
 """

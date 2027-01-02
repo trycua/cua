@@ -478,6 +478,9 @@ EOF
     run_test installed-app-calculator env -u CUA_E2E_RECORDINGS_ROOT \
       "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_calculator_macos_test -- \
       --ignored --nocapture --test-threads=1
+    run_test installed-app-system-settings env -u CUA_E2E_RECORDINGS_ROOT \
+      "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_system_settings_macos_test -- \
+      --ignored --nocapture --test-threads=1
     run_test installed-app-screen-sharing "${test_runner[@]}" test -p cua-driver-e2e --test screen_sharing_macos_test -- \
       --ignored --exact foreground_type_text_reaches_a_minimized_screen_sharing_window \
       --nocapture --test-threads=1

@@ -169,6 +169,51 @@ fn standalone_web_menu_button_html() -> String {
     )
 }
 
+/// Two links over the lower 60% of the viewport, every other control hidden.
+/// The left one changes the hash and the right one calls `history.pushState`,
+/// so each click is a same-document navigation. The page counts the routes it
+/// reached and compares the click's time with its own start. `route-load` is
+/// new in every document, so a reload after a renderer crash shows.
+#[cfg(target_os = "macos")]
+fn standalone_route_change_html() -> String {
+    standalone_fixture_html().replace(
+        "</body>",
+        r##"<style>
+  body > *:not(script):not(style) { visibility: hidden !important; }
+  .route-link { visibility: visible !important; position: fixed; top: 40%; bottom: 0; width: 50vw; }
+</style>
+<a id="route-hash" class="route-link" style="left:0" href="#">Hash route</a>
+<a id="route-push" class="route-link" style="left:50vw" href="/fixture?unreached=1">Pushed route</a>
+<span id="route-load" data-cua-id="route-load"></span>
+<span id="route-state" data-cua-id="route-state">routes=0</span>
+<script>
+  const routeStart = performance.now();
+  let routes = 0;
+  let clickTime = '';
+  document.getElementById('route-load').textContent = `load=${crypto.randomUUID()}`;
+  const reached = kind => {
+    routes += 1;
+    document.getElementById('route-state').textContent = `routes=${routes} ${kind} ${clickTime}`;
+  };
+  const timeClick = event => {
+    clickTime = event.timeStamp > routeStart ? 'current' : 'older-than-page';
+  };
+  document.getElementById('route-hash').addEventListener('click', event => {
+    timeClick(event);
+    event.currentTarget.setAttribute('href', `#route-${routes + 1}`);
+  });
+  window.addEventListener('hashchange', () => reached('hash'));
+  document.getElementById('route-push').addEventListener('click', event => {
+    event.preventDefault();
+    timeClick(event);
+    history.pushState({}, '', `/fixture?route=${routes + 1}`);
+    reached('push');
+  });
+</script>
+</body>"##,
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn standalone_generic_type_text_html() -> String {
     standalone_fixture_html().replace(
@@ -2762,6 +2807,45 @@ fn run_background_canvas_pixel_click(spec: &BrowserSpec) {
     });
 }
 
+/// A background pixel click at a fraction of a fresh window screenshot.
+#[cfg(target_os = "macos")]
+fn background_click_at(
+    fixture: &mut BrowserFixture,
+    session: &str,
+    fx: f64,
+    fy: f64,
+) -> ToolResponse {
+    let state = fixture.driver.call(
+        "get_window_state",
+        serde_json::json!({
+            "pid": fixture.pid as i64,
+            "window_id": fixture.window_id,
+            "session": session,
+        }),
+    );
+    assert!(!state.is_error(), "window capture: {}", state.raw);
+    let shot = state.structured();
+    let number = |key: &str| {
+        shot[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("window capture has no {key}: {}", state.raw))
+    };
+    let click = fixture.driver.call(
+        "click",
+        serde_json::json!({
+            "session": session,
+            "pid": fixture.pid as i64,
+            "window_id": fixture.window_id,
+            "x": (number("screenshot_width") * fx).round(),
+            "y": (number("screenshot_height") * fy).round(),
+            "capture_id": shot["capture_id"].as_str().expect("capture_id"),
+            "delivery_mode": "background",
+        }),
+    );
+    assert!(!click.is_error(), "background pixel click: {}", click.raw);
+    click
+}
+
 /// #7696: a background pixel click on an item of an open web popup (a list
 /// box result, a date picker's day) presses that item through accessibility:
 /// a routed pointer click closes such popups without choosing. A link in a
@@ -2796,39 +2880,7 @@ fn run_background_web_popup_pixel_click(spec: &BrowserSpec) {
         web_element_token(&mut fixture, "Result two");
         let session = format!("standalone-web-popup-click-{}", fixture.pid);
         run_with_background_oracles(&mut fixture, |fixture| {
-            let click_at = |fixture: &mut BrowserFixture, fx: f64, fy: f64| {
-                let state = fixture.driver.call(
-                    "get_window_state",
-                    serde_json::json!({
-                        "pid": fixture.pid as i64,
-                        "window_id": fixture.window_id,
-                        "session": session,
-                    }),
-                );
-                assert!(!state.is_error(), "window capture: {}", state.raw);
-                let shot = state.structured();
-                let number = |key: &str| {
-                    shot[key]
-                        .as_f64()
-                        .unwrap_or_else(|| panic!("window capture has no {key}: {}", state.raw))
-                };
-                let click = fixture.driver.call(
-                    "click",
-                    serde_json::json!({
-                        "session": session,
-                        "pid": fixture.pid as i64,
-                        "window_id": fixture.window_id,
-                        "x": (number("screenshot_width") * fx).round(),
-                        "y": (number("screenshot_height") * fy).round(),
-                        "capture_id": shot["capture_id"].as_str().expect("capture_id"),
-                        "delivery_mode": "background",
-                    }),
-                );
-                assert!(!click.is_error(), "popup click: {}", click.raw);
-                click
-            };
-
-            let result = click_at(fixture, 1.0 / 6.0, 0.75);
+            let result = background_click_at(fixture, &session, 1.0 / 6.0, 0.75);
             assert_eq!(
                 result.action_route(),
                 Some("accessibility"),
@@ -2843,12 +2895,12 @@ fn run_background_web_popup_pixel_click(spec: &BrowserSpec) {
             );
             wait_for_text(&fixture.server, "popup-listbox-state", "listbox=result-two");
 
-            let day = click_at(fixture, 0.5, 0.75);
+            let day = background_click_at(fixture, &session, 0.5, 0.75);
             assert_eq!(day.action_route(), Some("accessibility"), "{}", day.raw);
             assert_ne!(day.action_effect(), Some("suspected_noop"), "{}", day.raw);
             wait_for_text(&fixture.server, "popup-date-state", "date=15");
 
-            let plain = click_at(fixture, 5.0 / 6.0, 0.75);
+            let plain = background_click_at(fixture, &session, 5.0 / 6.0, 0.75);
             assert_ne!(
                 plain.action_route(),
                 Some("accessibility"),
@@ -2856,6 +2908,65 @@ fn run_background_web_popup_pixel_click(spec: &BrowserSpec) {
                 plain.raw
             );
             wait_for_text(&fixture.server, "popup-plain-state", "plain=clicked");
+
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
+}
+
+/// #7292: a background pixel click that changes the page's route leaves its
+/// renderer alive. Chromium takes the click's time from the event and crashes
+/// on a same-document navigation whose click looks older than the page.
+#[cfg(target_os = "macos")]
+fn run_background_route_change_click(spec: &BrowserSpec) {
+    let scenario = format!(
+        "macos-{}-standalone-background-route-change-click",
+        spec.name
+    );
+    let case = CaseSpec::delivered(
+        scenario.clone(),
+        spec.name.clone(),
+        "standalone-chromium",
+        "background_route_change_click",
+        Targeting::Px,
+        Delivery::Background,
+        Scope::Window,
+        DriverRoute::MacosCgEventPid,
+        vec![
+            OracleKind::FixtureState,
+            OracleKind::Focus,
+            OracleKind::ZOrder,
+            OracleKind::NoLeakedInput,
+        ],
+    );
+    execute_case(case, |evidence| {
+        let mut fixture = launch_browser_with_html(spec, &scenario, standalone_route_change_html());
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        wait_for_text(&fixture.server, "route-state", "routes=0");
+        let session = format!("standalone-route-change-click-{}", fixture.pid);
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let load = fixture.server.text("route-load").expect("page load id");
+            // Every route after the first also needs the renderer to have
+            // outlived the one before.
+            for (nth, (kind, fx)) in [("hash", 0.25), ("push", 0.75), ("hash", 0.25)]
+                .into_iter()
+                .enumerate()
+            {
+                let click = background_click_at(fixture, &session, fx, 0.75);
+                assert_ne!(
+                    click.action_route(),
+                    Some("accessibility"),
+                    "an accessibility press carries no event time: {}",
+                    click.raw
+                );
+                let expected = format!("routes={} {kind} current", nth + 1);
+                wait_for_text(&fixture.server, "route-state", &expected);
+            }
+            assert_eq!(
+                fixture.server.text("route-load").as_deref(),
+                Some(load.as_str()),
+                "the page was reloaded, so its renderer did not survive"
+            );
 
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         })
@@ -4923,6 +5034,11 @@ standalone_browser_test!(
 standalone_browser_test!(
     standalone_browser_background_web_popup_pixel_click,
     run_background_web_popup_pixel_click
+);
+#[cfg(target_os = "macos")]
+standalone_browser_test!(
+    standalone_browser_background_route_change_click,
+    run_background_route_change_click
 );
 #[cfg(target_os = "macos")]
 standalone_browser_test!(

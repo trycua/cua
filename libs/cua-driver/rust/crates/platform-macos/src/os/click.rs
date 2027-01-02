@@ -30,7 +30,7 @@ use crate::{
     ax::bindings::AXUIElementRef,
     focus::key_focus::FocusGuard,
     input::{
-        mouse::{button_named, click_desktop, click_pid, Aim, PidClick},
+        mouse::{button_named, click_desktop, click_pid, gesture_time, Aim, PidClick},
         skylight::ForegroundTarget,
     },
     key_focus_guard::{protect_with_front_windows, stacked, KEY_FOCUS},
@@ -206,13 +206,15 @@ impl Native {
             .ok_or_else(|| bad_argument("A pointer hold needs a window."))?;
         pixel_route::resolve(pid, Some(wid), pixel_route::PointerGesture::Other).await?;
         cover::refuse_point_under_own_popup(pid, wid, aim.screen.0, aim.screen.1, windows).await?;
-        Ok(Button::new(
+        let mut button = Button::new(
             WindowTarget::new(input.pid, wid.into()),
             wid.into(),
             input.action.button,
             aim.screen,
             local,
-        ))
+        );
+        button.gesture_time = gesture_time();
+        Ok(button)
     }
 
     async fn click_aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {

@@ -2,6 +2,19 @@
 
 All notable changes to Cua Perception releases are documented here.
 
+## [0.2.5](https://github.com/trycua/cua/compare/cua-perception-v0.2.4...cua-perception-v0.2.5) (2027-01-02)
+
+
+### Bug Fixes
+
+* **cua-perception:** retry wide text lines that lose characters ([#9660](https://github.com/trycua/cua/issues/9660)) ([ffa67f0](https://github.com/trycua/cua/commit/ffa67f06b4d21582349d0b37552a6a5c9aacfc66))
+* **cua-perception:** sign and notarize the macOS release binaries ([5c8cb41](https://github.com/trycua/cua/commit/5c8cb4176900c69938a5d11eabdea1fe2d3e9f52))
+
+
+### Performance Improvements
+
+* **cua-driver:** start the perception worker 2.6 times faster on arm64 ([#11626](https://github.com/trycua/cua/issues/11626)) ([6ae62ee](https://github.com/trycua/cua/commit/6ae62eebf85384b18da3cda7b9ca31fc9f8bd82c))
+
 ## [0.2.4](https://github.com/trycua/cua/compare/cua-perception-v0.2.3...cua-perception-v0.2.4) (2026-12-31)
 
 

@@ -719,6 +719,7 @@ async fn a_menu_goes_to_the_front_only_when_accessibility_can_t_choose() {
         path: vec!["File".into()],
         delivery: BEHIND,
         prompt: crate::security_prompt::PromptInput::Refuse,
+        automation_prompts: false,
     };
     let desk = os(Acts::default());
     desk.invoke_menu(choose()).await.unwrap();
@@ -1544,7 +1545,14 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
                 if named {
                     request["capture_id"] = json!(capture().await);
                 }
+                steps(&desk);
                 let r = call(&session, name, request.clone()).await;
+                if desktop && matches!(name, "type_text" | "press_key") {
+                    // Desktop keys go to the focus, never to a point.
+                    assert_eq!(r.structured_content.unwrap()["code"], "invalid_arguments");
+                    assert_eq!(steps(&desk), [""; 0]);
+                    continue;
+                }
                 assert_ne!(r.is_error, Some(true), "{r:?}");
                 assert_eq!(
                     desk.0.acts.aimed.lock().unwrap().pop(),

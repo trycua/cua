@@ -21,7 +21,7 @@ mod sck;
 mod shared_display;
 mod shared_window;
 mod tool;
-mod visibility;
+pub(crate) mod visibility;
 
 pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;

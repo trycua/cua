@@ -49,7 +49,7 @@ These run without the repo-local GUI applications:
 | Tool-contract gate | `schema_consistency_test.rs` | Shared tool schema parity and reviewed risk metadata across OS backends |
 | Configuration transport | `transport_config_persistence_test.rs` | CLI configuration persistence across daemon-backed processes |
 | Token and protocol surfaces | `protocol_schema_test.rs`, related tests | JSON-RPC-visible contract behavior |
-| Host policy and policy hook | `host_policy_test.rs`, `daemon_required_test.rs`, core `policy`, `ipc::policy_host` and `excluded_apps` tests | A bad or retired policy stops the driver before it binds, managed and user policy combine, limits and the hook see every action and batch step, excluded apps are redacted, and a missing host refuses |
+| Host policy and policy hook | `host_policy_test.rs`, `daemon_required_test.rs`, core `policy`, `ipc::policy_host` and `excluded_apps` tests | A bad or retired policy stops the driver before it binds, managed and user policy combine, limits and the hook see every action and batch step, excluded apps are redacted, desktop input stops at their windows, and a missing host refuses |
 | Browser attachment and launch | Core `consent` and `browser` | Exact request digests, provider deadline, loopback-only endpoints owned by the process, declined and unanswered prompts, window matching, session teardown of launched browsers, method policy, and the live-origin check before a command |
 
 Some protocol tests spawn the driver process. They remain deterministic because

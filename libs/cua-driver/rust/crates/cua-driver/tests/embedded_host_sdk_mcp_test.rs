@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use cua_driver_contract::StartSessionInput;
 use cua_driver_core::{ipc::policy_host, HostAction, HostDecision, HostPolicyHook};
 use cua_driver_sdk::{
-    CuaDriver, EmbeddedCuaDriverHost, EmbeddedDriverHostOptions, EmbeddedDriverHostState,
+    CuaDriver, DriverPolicyAction, DriverPolicyDecision, DriverPolicyHook, DriverPolicyHookError,
+    EmbeddedCuaDriverHost, EmbeddedDriverHostOptions, EmbeddedDriverHostState,
     EmbeddedEnvironmentVariable,
 };
 use cua_driver_testkit::{spawn_in_job, ChildReaper, IsolatedStateRoot};
@@ -32,8 +33,15 @@ fn read_json(reader: &mut BufReader<std::process::ChildStdout>) -> Value {
 fn isolated_driver_host(
     host_bundle_id: &str,
 ) -> (std::sync::Arc<EmbeddedCuaDriverHost>, IsolatedStateRoot) {
+    isolated_driver_host_with(host_bundle_id, |_| {})
+}
+
+fn isolated_driver_host_with(
+    host_bundle_id: &str,
+    configure: impl FnOnce(&mut EmbeddedDriverHostOptions),
+) -> (std::sync::Arc<EmbeddedCuaDriverHost>, IsolatedStateRoot) {
     let state = IsolatedStateRoot::new().expect("isolated driver state root");
-    let host = EmbeddedCuaDriverHost::with_options(EmbeddedDriverHostOptions {
+    let mut options = EmbeddedDriverHostOptions {
         binary_path: env!("CARGO_BIN_EXE_cua-driver").into(),
         host_bundle_id: host_bundle_id.into(),
         socket_path: None,
@@ -54,8 +62,11 @@ fn isolated_driver_host(
         // No overlay window on the developer's display.
         no_overlay: true,
         capture_stderr: false,
-    })
-    .expect("construct host");
+        require_hook: false,
+        policy_hook: None,
+    };
+    configure(&mut options);
+    let host = EmbeddedCuaDriverHost::with_options(options).expect("construct host");
     (host, state)
 }
 
@@ -130,6 +141,8 @@ fn capturing_host(
         inherit_stderr: false,
         no_overlay: false,
         capture_stderr: true,
+        require_hook: false,
+        policy_hook: None,
     })
     .expect("construct capturing host")
 }
@@ -286,6 +299,119 @@ async fn the_embedding_app_is_the_policy_host_over_the_socket() {
         "a host that left still counts"
     );
     host.stop().await.expect("stop embedded host");
+}
+
+/// With the hook in its options a host has no moment in which its daemon runs
+/// without rules, and a restart keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_in_the_host_options_decides_from_the_first_action() {
+    struct NoConfig;
+    #[async_trait::async_trait]
+    impl DriverPolicyHook for NoConfig {
+        async fn decide(
+            &self,
+            action: DriverPolicyAction,
+        ) -> Result<DriverPolicyDecision, DriverPolicyHookError> {
+            Ok(match action.verb.as_str() {
+                "get_config" => DriverPolicyDecision::Deny {
+                    reason: "config is private".into(),
+                },
+                _ => DriverPolicyDecision::Allow,
+            })
+        }
+        async fn confirm(
+            &self,
+            _: DriverPolicyAction,
+            _: String,
+        ) -> Result<bool, DriverPolicyHookError> {
+            Ok(false)
+        }
+    }
+
+    let (host, _state) = isolated_driver_host_with("com.trycua.embedded-hook-test", |options| {
+        options.policy_hook = Some(std::sync::Arc::new(NoConfig));
+    });
+    let mut connection = host.clone().start().await.expect("start embedded host");
+    for restarted in [false, true] {
+        if restarted {
+            connection = host.clone().restart().await.expect("restart embedded host");
+        }
+        let sdk = CuaDriver::connect(Some(connection.socket_path.clone())).expect("connect SDK");
+        let call = |tool: &str| sdk.call_tool(tool.into(), "{}".into());
+        let refused = call("get_config").await.unwrap();
+        assert!(
+            refused.is_error && refused.text.contains("config is private"),
+            "{}",
+            refused.text
+        );
+        let allowed = call("get_recording_state").await.unwrap();
+        assert!(!allowed.is_error, "{}", allowed.text);
+    }
+    host.stop().await.expect("stop embedded host");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_hook_refuses_until_the_host_attaches_it() {
+    struct Yes;
+    #[async_trait::async_trait]
+    impl HostPolicyHook for Yes {
+        async fn decide(&self, _: &HostAction) -> HostDecision {
+            HostDecision::Allow
+        }
+    }
+    let (host, _state) = isolated_driver_host_with("com.trycua.embedded-require-test", |options| {
+        options.require_hook = true;
+    });
+    let connection = host.clone().start().await.expect("start embedded host");
+    let sdk = CuaDriver::connect(Some(connection.socket_path.clone())).expect("connect SDK");
+    let read = || sdk.call_tool("get_config".into(), "{}".into());
+    assert!(read().await.unwrap().is_error, "nobody decides yet");
+    let answering = policy_host::attach(&connection.socket_path, std::sync::Arc::new(Yes))
+        .await
+        .expect("the embedding process may attach");
+    let answering = tokio::spawn(answering);
+    let allowed = read().await.unwrap();
+    assert!(!allowed.is_error, "{}", allowed.text);
+    host.stop().await.expect("stop embedded host");
+    let _ = answering.await;
+}
+
+/// launchd, init or a subreaper adopts a daemon whose host is gone. It must
+/// not take the host's place.
+#[cfg(unix)]
+#[test]
+fn an_adopted_daemon_refuses_to_start() {
+    let state = IsolatedStateRoot::new().expect("isolated driver state root");
+    let directory = cua_driver_testkit::socket_tempdir().unwrap();
+    let (socket, said) = (
+        directory.path().join("d.sock"),
+        directory.path().join("err"),
+    );
+    // The shell in between exits at once, so the daemon starts as an orphan.
+    let script = r#"(sleep 0.3; exec "$0" serve --embedded --parent-liveness-stdio \
+        --socket "$1" --no-overlay </dev/null >"$2" 2>&1; ) &"#;
+    let launched = Command::new("/bin/sh")
+        .args(["-c", script, env!("CARGO_BIN_EXE_cua-driver")])
+        .args([&socket, &said])
+        .envs(state.env())
+        .env(
+            "CUA_DRIVER_EMBEDDED_HOST_PID",
+            std::process::id().to_string(),
+        )
+        .status()
+        .unwrap();
+    assert!(launched.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(&said).unwrap_or_default();
+        if text.contains("host app") {
+            assert!(!text.contains("listening"), "{text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no refusal: {text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!socket.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

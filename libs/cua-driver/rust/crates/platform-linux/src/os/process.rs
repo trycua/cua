@@ -2,11 +2,15 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::proc_fs::{process_exit_observation, read_process_stat};
-use cua_driver_core::os::{wait_for_effect, Refusal, Terminated};
+use cua_driver_core::{
+    host_process::signal_pid,
+    os::{wait_for_effect, Refusal, Terminated},
+};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
 pub(crate) fn terminate(pid: u32) -> Result<Terminated, Refusal> {
+    let process = signal_pid(pid)?;
     // The instance as it was before the signal tells its exit from a later
     // process that reused the pid.
     let before = read_process_stat(pid)
@@ -17,8 +21,8 @@ pub(crate) fn terminate(pid: u32) -> Result<Terminated, Refusal> {
     let mut exit = ExitSignal(crate::tty::pidfd_open(pid));
     wait_for_effect(
         |limit| exit.wait(limit),
-        // SAFETY: thin syscall wrapper.
-        |_| match unsafe { libc::kill(pid as i32, libc::SIGKILL) } {
+        // SAFETY: a positive pid, so the signal goes to this one process.
+        |_| match unsafe { libc::kill(process, libc::SIGKILL) } {
             0 => Ok(()),
             _ => {
                 let error = std::io::Error::last_os_error();

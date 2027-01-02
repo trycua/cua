@@ -529,6 +529,9 @@ fn daemon_metadata_response(
 /// What `status`, `doctor` and an embedding app read about this daemon.
 fn policy_status(policy_host: Option<&Bridge>) -> Value {
     let mut status = cua_driver_core::HostPolicy::status_json();
+    if policy_host.is_some_and(Bridge::is_required) && status["policy"].is_object() {
+        status["policy"]["require_hook"] = json!(true);
+    }
     status["policy_host"] = json!(match policy_host {
         None => "unavailable",
         Some(bridge) if bridge.is_attached() => "attached",

@@ -656,8 +656,8 @@ impl Operation {
                     Linux => "Pixel X — the element px action form: pixel-click there to focus, then send the \
                         key. Use when the key must go to a Chromium/Electron surface the AX path can't focus. \
                         Pass with y, no element_token. Window-local pixels by default (same convention as \
-                        click); for get_desktop_state pixels pass scope:\"desktop\" (or \
-                        coordinate_frame:\"desktop\").",
+                        click); for get_desktop_state pixels pass coordinate_frame:\"desktop\". Not with \
+                        scope:\"desktop\": click first.",
                     Windows => "Window-local screenshot-pixel X — the element px action form: pixel-click there \
                         to focus, then send the key. Use when the key must go to a Chromium/Electron surface \
                         the UIA path can't focus. Pass with y, no element_token.",
@@ -727,8 +727,9 @@ impl Operation {
                 }),
                 "x": {"type": "number", "description": (match platform {
                     Linux => "With y and no token, click before typing to focus a rendered field. Use window \
-                        screenshot pixels. For get_desktop_state pixels set scope:\"desktop\" or \
-                        coordinate_frame:\"desktop\" to avoid clicking the wrong field.",
+                        screenshot pixels. For get_desktop_state pixels set \
+                        coordinate_frame:\"desktop\" to avoid clicking the wrong field. Not with \
+                        scope:\"desktop\": click first.",
                     Windows => "Window-local screenshot-pixel X of the field to type into — the element px \
                         action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish \
                         real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path \

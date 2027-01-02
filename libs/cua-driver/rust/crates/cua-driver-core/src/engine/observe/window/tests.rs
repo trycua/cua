@@ -48,6 +48,14 @@ pub(crate) struct Desktop {
     pub displays: Mutex<Display>,
     /// The on-screen windows, for hit tests of desktop input.
     pub windows: Mutex<Vec<WindowRecord>>,
+    /// The window system cannot list what is on screen.
+    pub inventory_fails: std::sync::atomic::AtomicBool,
+    /// Who has the keyboard, when it is not the vault of pid 4.
+    pub focused: Mutex<Option<u32>>,
+    /// No process can be identified.
+    pub anonymous: std::sync::atomic::AtomicBool,
+    /// The pids [`Os::terminate`] ended.
+    pub ended: Mutex<Vec<u32>>,
     locked: bool,
     session_locked: std::sync::atomic::AtomicBool,
     verified: bool,
@@ -81,6 +89,10 @@ impl Default for Desktop {
                 monitors: None,
             }),
             windows: Default::default(),
+            inventory_fails: Default::default(),
+            focused: Default::default(),
+            anonymous: Default::default(),
+            ended: Default::default(),
             locked: false,
             session_locked: Default::default(),
             verified: true,
@@ -297,7 +309,8 @@ impl<const OS: char> Os for Fake<OS> {
     }
 
     async fn processes(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
-        Some(crate::browser::ProcessFingerprint {
+        let anonymous = self.0.anonymous.load(std::sync::atomic::Ordering::Acquire);
+        (!anonymous).then(|| crate::browser::ProcessFingerprint {
             pid,
             start_time: Some(self.0.generation.load(std::sync::atomic::Ordering::Acquire)),
             executable: None,
@@ -334,8 +347,9 @@ impl<const OS: char> Os for Fake<OS> {
             ..Default::default()
         })
     }
-    fn terminate(&self, _: u32) -> Result<Terminated, Refusal> {
-        unimplemented!()
+    fn terminate(&self, pid: u32) -> Result<Terminated, Refusal> {
+        self.0.ended.lock().unwrap().push(pid);
+        Ok(Terminated::Ended)
     }
     fn window_owner(&self, id: u64) -> Option<u32> {
         (id == 9 || self.0.browser.is_some() && id == 10).then_some(4)
@@ -350,6 +364,16 @@ impl<const OS: char> Os for Fake<OS> {
         }
     }
     fn frontmost(&self) -> crate::active_context::Frontmost {
+        if let Some(pid) = *self.0.focused.lock().unwrap() {
+            return crate::active_context::Frontmost {
+                context: crate::ActiveContext {
+                    frontmost_pid: Some(pid),
+                    app_name: Some("Editor".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        }
         crate::active_context::Frontmost {
             context: crate::ActiveContext {
                 frontmost_pid: Some(4),
@@ -367,6 +391,35 @@ impl<const OS: char> Os for Fake<OS> {
             windows: self.0.windows.lock().unwrap().clone(),
             ..Default::default()
         })
+    }
+    /// Front to back by `z_index`, as `windows` has them.
+    fn visible_surfaces(
+        &self,
+        _: &crate::CaptureFilter,
+    ) -> Result<Vec<crate::capture_filter::InputSurface>, Refusal> {
+        use crate::capture_filter::{CaptureWindow, InputSurface};
+        if self
+            .0
+            .inventory_fails
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(crate::CaptureFilter::unavailable("no window list"));
+        }
+        let windows = self.0.windows.lock().unwrap();
+        let surface = |window: &WindowRecord| InputSurface {
+            depth: window.z_index.map(|z| 1000 - z),
+            absorbs: match window.native {
+                WindowDetail::Macos { layer, .. } => layer == 0,
+                _ => true,
+            },
+            window: CaptureWindow {
+                id: window.id.0,
+                pid: window.pid.map(|pid| pid.0),
+                identifiers: vec![window.app.clone()],
+                bounds: window.frame,
+            },
+        };
+        Ok(windows.iter().map(surface).collect())
     }
     async fn bring_forward(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
@@ -1734,7 +1787,7 @@ mod exclusion {
 
     type Fixture = Fake<LINUX>;
 
-    fn session(os: &Fixture, restrictions: HostPolicy) -> Arc<Session<Fixture>> {
+    fn session<const OS: char>(os: &Fake<OS>, restrictions: HostPolicy) -> Arc<Session<Fake<OS>>> {
         let mut driver = Driver::new(os.clone(), restrictions);
         for op in [
             Operation::Desktop,
@@ -1743,9 +1796,12 @@ mod exclusion {
             Operation::Click,
             Operation::Drag,
             Operation::TypeText,
+            Operation::PressKey,
         ] {
             driver.services.operations.insert(op.name().into(), op);
-            driver.services.describe(op.definition(Platform::Linux));
+            driver
+                .services
+                .describe(op.definition(Fake::<OS>::PLATFORM));
         }
         for name in ["active_context", "screen_lock"] {
             let contract = cua_driver_contract::tool_contract(name).unwrap();
@@ -1754,11 +1810,20 @@ mod exclusion {
         Arc::new(driver).session(Default::default())
     }
 
-    async fn call(session: &Session<Fixture>, tool: &str, args: Value) -> ToolResult {
+    async fn call<const OS: char>(
+        session: &Session<Fake<OS>>,
+        tool: &str,
+        args: Value,
+    ) -> ToolResult {
         session.invoke(tool, args, Pixels::Screenshot, false).await
     }
 
-    async fn refused(session: &Session<Fixture>, tool: &str, args: Value, reason: &str) {
+    async fn refused<const OS: char>(
+        session: &Session<Fake<OS>>,
+        tool: &str,
+        args: Value,
+        reason: &str,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("forbidden.png");
         let mut args = args;
@@ -1913,6 +1978,156 @@ mod exclusion {
             refused(&session, "drag", drag, "excluded_app_blocked").await;
         }
         assert!(crate::engine::act::tests::steps(&os).is_empty());
+    }
+
+    /// The button is down all the way, so the vault would see the drag pass.
+    #[tokio::test]
+    async fn a_desktop_drag_never_crosses_an_excluded_window() {
+        let os = Fixture::default();
+        side_by_side(&os);
+        // The vault is a strip in the middle of a bare desktop.
+        os.0.windows.lock().unwrap()[0].frame =
+            crate::accessibility::Frame::Points([3., 0., 1., 4.]);
+        let session = session(&os, excluding_pid_4());
+        call(&session, "get_desktop_state", json!({})).await;
+        let ends = json!({"from_x":1, "from_y":1, "to_x":6, "to_y":1});
+        let path = json!({"path":[[1, 1], [2, 1], [6, 2]]});
+        for mut drag in [ends, path] {
+            drag["scope"] = json!("desktop");
+            drag["delivery_mode"] = json!("foreground");
+            refused(&session, "drag", drag, "excluded_app_blocked").await;
+        }
+        assert!(crate::engine::act::tests::steps(&os).is_empty());
+        let clear = json!({"scope":"desktop", "from_x":4, "from_y":1, "to_x":6, "to_y":2,
+            "delivery_mode":"foreground"});
+        let sent = call(&session, "drag", clear).await;
+        assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    }
+
+    /// Password managers live in floating panels, menu-bar extras and pop-up
+    /// menus, above the layer of ordinary windows.
+    #[tokio::test]
+    async fn desktop_clicks_stop_at_an_excluded_window_on_any_layer() {
+        type Mac = Fake<'m'>;
+        for layer in [0, 3, 8, 25, 101] {
+            let os = Mac::default();
+            let window = |id, pid, z, layer| WindowRecord {
+                id: WindowId(id),
+                pid: Some(Pid(pid)),
+                app: format!("app{pid}"),
+                title: String::new(),
+                frame: crate::accessibility::Frame::Points([0., 0., 8., 4.]),
+                on_screen: true,
+                z_index: Some(z),
+                native: WindowDetail::Macos {
+                    layer,
+                    current_space: None,
+                    on_current_space: None,
+                    spaces: None,
+                    kind: cua_driver_contract::WindowKind::Normal,
+                },
+            };
+            let click = json!({"scope":"desktop", "x":1, "y":1, "delivery_mode":"foreground"});
+            let session = session(&os, excluding_pid_4());
+            call(&session, "get_desktop_state", json!({})).await;
+            *os.0.windows.lock().unwrap() = vec![window(9, 4, 2, layer), window(12, 7, 1, 0)];
+            refused(&session, "click", click.clone(), "excluded_app_blocked").await;
+            // Behind an ordinary window it gets nothing, behind a panel that
+            // may be click-through it might.
+            *os.0.windows.lock().unwrap() = vec![window(9, 4, 1, layer), window(12, 7, 2, 0)];
+            let sent = call(&session, "click", click.clone()).await;
+            assert_ne!(sent.is_error, Some(true), "layer {layer}: {sent:?}");
+            *os.0.windows.lock().unwrap() = vec![window(9, 4, 1, layer), window(12, 7, 2, 25)];
+            refused(&session, "click", click, "excluded_app_blocked").await;
+            assert_eq!(os.0.acts.aimed.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_clicks_are_refused_while_the_windows_cannot_be_listed() {
+        let os = Fixture::default();
+        side_by_side(&os);
+        let open = session(&os, HostPolicy::default());
+        let limited = session(&os, excluding_pid_4());
+        let click = json!({"scope":"desktop", "x":6, "y":1, "delivery_mode":"foreground"});
+        for session in [&open, &limited] {
+            call(session, "get_desktop_state", json!({})).await;
+        }
+        os.0.inventory_fails
+            .store(true, std::sync::atomic::Ordering::Release);
+        refused(&limited, "click", click.clone(), "excluded_app_blocked").await;
+        assert!(crate::engine::act::tests::steps(&os).is_empty());
+        // Nothing is excluded here, so nobody needs to know.
+        let sent = call(&open, "click", click).await;
+        assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    }
+
+    /// The driver cannot tell where a handler of the host would click.
+    #[tokio::test]
+    async fn a_desktop_click_of_a_host_handler_is_refused_while_apps_are_excluded() {
+        let os = Fixture::default();
+        side_by_side(&os);
+        *os.0.focused.lock().unwrap() = Some(7);
+        let mut driver = Driver::new(os.clone(), excluding_pid_4());
+        driver
+            .services
+            .register_handler(Operation::Click.definition(Platform::Linux), |_| async {
+                panic!("the handler ran")
+            });
+        let session = Arc::new(driver).session(HostPolicy::default());
+        let click = json!({"scope":"desktop", "x":1, "y":1, "delivery_mode":"foreground"});
+        refused(&session, "click", click, "excluded_app_blocked").await;
+    }
+
+    /// A press at the point need not move the focus: it can miss the screen,
+    /// or land on something that never takes the keyboard.
+    #[tokio::test]
+    async fn desktop_keys_take_no_point() {
+        let os = Fixture::default();
+        side_by_side(&os);
+        let (vault, editor) = (None, Some(7));
+        for (policy, focused) in [
+            (excluding_pid_4(), vault),
+            (excluding_pid_4(), editor),
+            (HostPolicy::default(), editor),
+        ] {
+            *os.0.focused.lock().unwrap() = focused;
+            let session = session(&os, policy);
+            for read in [false, true] {
+                if read {
+                    call(&session, "get_desktop_state", json!({})).await;
+                }
+                for point in [
+                    json!({"x":-9999, "y":-9999}),
+                    json!({"x":6, "y":1}),
+                    json!({"x":6}),
+                    json!({"x":"6", "y":"1"}),
+                ] {
+                    for (name, what) in [
+                        ("type_text", json!({"text":"secret"})),
+                        ("press_key", json!({"key":"return"})),
+                    ] {
+                        for place in [
+                            json!({"scope":"desktop"}),
+                            json!({"target":{"kind":"desktop"}}),
+                        ] {
+                            let mut args = json!({"delivery_mode":"foreground"});
+                            for more in [&point, &what, &place] {
+                                let more = more.as_object().unwrap().clone();
+                                args.as_object_mut().unwrap().extend(more);
+                            }
+                            refused(&session, name, args, "invalid_arguments").await;
+                        }
+                    }
+                }
+            }
+            assert!(crate::engine::act::tests::steps(&os).is_empty());
+        }
+        // Without a point they go where the focus is.
+        let session = session(&os, excluding_pid_4());
+        let typed = json!({"scope":"desktop", "text":"hi", "delivery_mode":"foreground"});
+        let sent = call(&session, "type_text", typed).await;
+        assert_ne!(sent.is_error, Some(true), "{sent:?}");
     }
 
     /// The fake's focused window belongs to pid 4.

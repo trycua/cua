@@ -57,6 +57,12 @@ pub struct HostPolicy {
     /// Input that can answer an OS security or consent prompt. Only for a
     /// disposable machine.
     pub security_prompts: bool,
+    /// Scripting another app on macOS when the system would first ask the
+    /// user for Automation consent. Without it such a call is refused as
+    /// `automation_consent_required`, and no prompt shows. Unset, it follows
+    /// who owns the permission prompts: no for an app that embeds the driver,
+    /// yes for a standalone one. See [`Self::allows_automation_prompts`].
+    pub automation_prompts: Option<bool>,
     /// An embedding host must attach its hook before any action runs.
     pub require_hook: bool,
     pub disabled_tools: BTreeSet<String>,
@@ -70,6 +76,7 @@ impl Default for HostPolicy {
             foreground: true,
             existing_browser_profiles: true,
             security_prompts: false,
+            automation_prompts: None,
             require_hook: false,
             disabled_tools: BTreeSet::new(),
             excluded: Vec::new(),
@@ -86,6 +93,8 @@ struct Document {
     foreground: bool,
     existing_browser_profiles: bool,
     security_prompts: bool,
+    #[serde(deserialize_with = "stated")]
+    automation_prompts: Option<bool>,
     require_hook: bool,
     disabled_tools: BTreeSet<String>,
     #[serde(deserialize_with = "present")]
@@ -99,6 +108,11 @@ fn present<'de, D: serde::Deserializer<'de>>(
     ExcludedAppsPolicy::deserialize(input).map(Some)
 }
 
+/// So is `automation_prompts: null`.
+fn stated<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
+}
+
 impl Default for Document {
     fn default() -> Self {
         let HostPolicy {
@@ -106,6 +120,7 @@ impl Default for Document {
             foreground,
             existing_browser_profiles,
             security_prompts,
+            automation_prompts,
             require_hook,
             disabled_tools,
             ..
@@ -115,6 +130,7 @@ impl Default for Document {
             foreground,
             existing_browser_profiles,
             security_prompts,
+            automation_prompts,
             require_hook,
             disabled_tools,
             excluded_apps: None,
@@ -145,6 +161,7 @@ impl HostPolicy {
             foreground: document.foreground,
             existing_browser_profiles: document.existing_browser_profiles,
             security_prompts: document.security_prompts,
+            automation_prompts: document.automation_prompts,
             require_hook: document.require_hook,
             disabled_tools: document.disabled_tools,
             excluded: Vec::new(),
@@ -163,10 +180,30 @@ impl HostPolicy {
             existing_browser_profiles: self.existing_browser_profiles
                 && other.existing_browser_profiles,
             security_prompts: self.security_prompts && other.security_prompts,
+            automation_prompts: match (self.automation_prompts, other.automation_prompts) {
+                (Some(one), Some(two)) => Some(one && two),
+                (one, two) => one.or(two),
+            },
             require_hook: self.require_hook || other.require_hook,
             disabled_tools: &self.disabled_tools | &other.disabled_tools,
             excluded: [&self.excluded[..], &other.excluded[..]].concat(),
         }
+    }
+
+    /// What an unset [`Self::automation_prompts`] means for one runtime, as a
+    /// limit to [`intersect`](Self::intersect) with. Apply it when the runtime
+    /// is created, so that no session can set it later.
+    pub fn automation_default(&self, host_owns_prompts: bool) -> Self {
+        let standalone = !host_owns_prompts && !crate::host_owned_runtime();
+        Self {
+            automation_prompts: self.automation_prompts.or(Some(standalone)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn allows_automation_prompts(&self) -> bool {
+        self.automation_prompts
+            .unwrap_or_else(|| !crate::host_owned_runtime())
     }
 
     pub fn allows_tool(&self, name: &str) -> bool {
@@ -207,6 +244,7 @@ impl HostPolicy {
                 "foreground": policy.foreground,
                 "existing_browser_profiles": policy.existing_browser_profiles,
                 "security_prompts": policy.security_prompts,
+                "automation_prompts": policy.allows_automation_prompts(),
                 "require_hook": policy.require_hook,
                 "disabled_tools": policy.disabled_tools,
                 "excludes_apps": !policy.excluded.is_empty(),
@@ -312,6 +350,36 @@ mod tests {
         ] {
             assert!(HostPolicy::parse(retired).is_err(), "{retired}");
         }
+    }
+
+    #[test]
+    fn whoever_owns_the_prompts_decides_about_automation_unless_the_policy_says() {
+        let parse = |source| HostPolicy::parse(source).unwrap();
+        let (on, off) = (
+            parse("automation_prompts: true"),
+            parse("automation_prompts: false"),
+        );
+        let unset = HostPolicy::default();
+        let settled = |policy: &HostPolicy, host| {
+            let policy = policy.intersect(&policy.automation_default(host));
+            // A session can only take away from what its runtime allows.
+            assert_eq!(policy.intersect(&off).automation_prompts, Some(false));
+            let widened = policy.intersect(&on).allows_automation_prompts();
+            assert_eq!(widened, policy.allows_automation_prompts());
+            widened
+        };
+        for (policy, standalone, embedded) in [
+            (&unset, true, false),
+            (&on, true, true),
+            (&off, false, false),
+            (&unset.intersect(&on), true, true),
+            (&on.intersect(&off), false, false),
+        ] {
+            assert_eq!(settled(policy, false), standalone, "{policy:?}");
+            assert_eq!(settled(policy, true), embedded, "{policy:?}");
+        }
+        assert!(HostPolicy::parse("automation_prompts: null").is_err());
+        assert!(HostPolicy::parse("automation_prompts: ask").is_err());
     }
 
     #[test]

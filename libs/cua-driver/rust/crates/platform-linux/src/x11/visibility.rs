@@ -2,18 +2,24 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Identity and geometry without an AT-SPI walk. The foreground query reads
-//! just one XID. A filtered capture also accounts for window manager frames,
-//! override-redirect windows and clients without titles.
+//! just one XID. A filtered capture and desktop input also account for window
+//! manager frames, override-redirect windows and clients without titles.
 
 use super::{get_window_class, get_window_list, get_window_title, root_windows, OwnerResolver};
 use anyhow::{ensure, Result};
 use cua_driver_core::{
-    accessibility::Frame, active_context::Frontmost, capture_filter::CaptureWindow, ActiveContext,
+    accessibility::Frame,
+    active_context::Frontmost,
+    capture_filter::{CaptureWindow, InputSurface},
+    ActiveContext, CaptureFilter,
 };
 use std::collections::HashMap;
 use x11rb::{
-    connection::Connection,
-    protocol::xproto::{ConnectionExt, MapState, Window, WindowClass},
+    connection::{Connection, RequestConnection as _},
+    protocol::{
+        shape::{self, ConnectionExt as _, SK},
+        xproto::{ConnectionExt, MapState, Rectangle, Window, WindowClass},
+    },
     rust_connection::RustConnection,
 };
 
@@ -58,7 +64,7 @@ pub(crate) fn app_identifiers(pid: u32, target: Option<u64>) -> Result<Vec<Strin
 
 /// Give every surface its owner's matching class, including popups that
 /// have no class of their own. Resolve process names outside the server grab.
-pub(crate) fn bind_owners(windows: &mut [CaptureWindow], filter: &cua_driver_core::CaptureFilter) {
+pub(crate) fn bind_owners(windows: &mut [CaptureWindow], filter: &CaptureFilter) {
     let mut classes = HashMap::new();
     let mut processes = HashMap::new();
     for window in windows.iter() {
@@ -160,6 +166,77 @@ fn front_to_back(
 /// Called on the very connection reading the pixels, while holding the
 /// server grab. Never open another connection or invoke a compositor here.
 pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<CaptureWindow>> {
+    let shown = stack(conn, root)?.into_iter().filter(|s| s.painted);
+    Ok(shown.map(|surface| surface.window).collect())
+}
+
+/// Every surface a press on the root can reach, including windows that only
+/// take input and paint nothing.
+pub(crate) fn input_surfaces(filter: &CaptureFilter) -> Result<Vec<InputSurface>> {
+    let (stack, whole) = {
+        let (conn, screen) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        // Dropping the connection also ends the grab.
+        conn.grab_server()?.check()?;
+        let stack = stack(&conn, root)?;
+        // Without the extension no window can have a shape.
+        let shapes = conn.extension_information(shape::X11_EXTENSION_NAME)?;
+        let whole = stack
+            .iter()
+            .map(|surface| {
+                if shapes.is_none() {
+                    return Ok(true);
+                }
+                let input = conn.shape_get_rectangles(surface.parent, SK::INPUT)?;
+                Ok(takes_all(
+                    &input.reply()?.rectangles,
+                    surface.size,
+                    surface.border,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (stack, whole)
+    };
+    let mut windows: Vec<_> = stack.into_iter().map(|surface| surface.window).collect();
+    if !filter.exclude_bundle_ids.is_empty() {
+        bind_owners(&mut windows, filter);
+    }
+    let surface = |(depth, (window, absorbs))| InputSurface {
+        window,
+        depth: Some(depth),
+        absorbs,
+    };
+    Ok(windows
+        .into_iter()
+        .zip(whole)
+        .enumerate()
+        .map(surface)
+        .collect())
+}
+
+/// Whether an input shape spans the whole window, its border included.
+/// Translucent pixels take input as well, but a shape can leave holes.
+fn takes_all(shape: &[Rectangle], (width, height): (u16, u16), border: u16) -> bool {
+    let border = i32::from(border);
+    let spans = |at: i16, length: u16, side: u16| {
+        i32::from(at) <= -border && i32::from(at) + i32::from(length) >= i32::from(side) + border
+    };
+    shape
+        .iter()
+        .any(|r| spans(r.x, r.width, width) && spans(r.y, r.height, height))
+}
+
+struct Surface {
+    window: CaptureWindow,
+    /// The child of the root: the client's frame, or the window itself.
+    parent: Window,
+    size: (u16, u16),
+    border: u16,
+    painted: bool,
+}
+
+/// The viewable children of the root, front to back.
+fn stack(conn: &RustConnection, root: Window) -> Result<Vec<Surface>> {
     let children = conn.query_tree(root)?.reply()?.children;
     let (clients, _) = get_window_list(conn, root)?;
     ensure!(
@@ -178,8 +255,7 @@ pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<Captur
     let mut windows = Vec::new();
     for (parent, id) in front_to_back(children, frames) {
         let attributes = conn.get_window_attributes(parent)?.reply()?;
-        if attributes.map_state != MapState::VIEWABLE || attributes.class == WindowClass::INPUT_ONLY
-        {
+        if attributes.map_state != MapState::VIEWABLE {
             continue;
         }
         let bounds = conn.get_geometry(parent)?.reply()?;
@@ -189,16 +265,22 @@ pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<Captur
         if let Some((instance, class)) = get_window_class(conn, id) {
             identifiers.extend([instance, class]);
         }
-        windows.push(CaptureWindow {
-            id: id.into(),
-            pid,
-            identifiers,
-            bounds: Frame::Pixels(
-                bounds.x.into(),
-                bounds.y.into(),
-                u32::from(bounds.width) + 2 * border,
-                u32::from(bounds.height) + 2 * border,
-            ),
+        windows.push(Surface {
+            window: CaptureWindow {
+                id: id.into(),
+                pid,
+                identifiers,
+                bounds: Frame::Pixels(
+                    bounds.x.into(),
+                    bounds.y.into(),
+                    u32::from(bounds.width) + 2 * border,
+                    u32::from(bounds.height) + 2 * border,
+                ),
+            },
+            parent,
+            size: (bounds.width, bounds.height),
+            border: bounds.border_width,
+            painted: attributes.class != WindowClass::INPUT_ONLY,
         });
     }
     Ok(windows)
@@ -207,7 +289,25 @@ pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<Captur
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::{image_utils::RgbaFrame, CaptureFilter};
+    use cua_driver_core::image_utils::RgbaFrame;
+
+    #[test]
+    fn a_window_with_holes_in_its_input_shape_hides_nothing() {
+        let rect = |x, y, width, height| Rectangle {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert!(takes_all(&[rect(0, 0, 80, 60)], (80, 60), 0));
+        assert!(takes_all(&[rect(-2, -2, 84, 64)], (80, 60), 2));
+        // The border lets clicks through.
+        assert!(!takes_all(&[rect(0, 0, 80, 60)], (80, 60), 2));
+        // Click-through, and a shape with a hole.
+        assert!(!takes_all(&[], (80, 60), 0));
+        let halves = [rect(0, 0, 80, 20), rect(0, 40, 80, 20)];
+        assert!(!takes_all(&halves, (80, 60), 0));
+    }
 
     #[test]
     fn root_stacking_keeps_override_redirect_popups_between_client_frames() {

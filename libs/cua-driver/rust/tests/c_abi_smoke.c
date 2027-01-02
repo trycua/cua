@@ -66,9 +66,8 @@ int main(void) {
   if (cua_driver_abi_version_v1(&version) != CUA_DRIVER_STATUS_OK ||
       version.struct_size != sizeof(CuaDriverAbiVersion) ||
       version.major != CUA_DRIVER_ABI_MAJOR ||
-      !cua_driver_abi_is_compatible_v1(1, 1) ||
-      !cua_driver_abi_is_compatible_v1(1, 2) ||
-      !cua_driver_abi_is_compatible_v1(1, 3) ||
+      cua_driver_abi_is_compatible_v1(1, 3) ||
+      cua_driver_abi_is_compatible_v1(1, 4) ||
       !cua_driver_abi_is_compatible_v1(CUA_DRIVER_ABI_MAJOR,
                                        CUA_DRIVER_ABI_MINOR)) {
     return fail("ABI version negotiation failed", NULL);

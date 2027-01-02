@@ -213,6 +213,12 @@ impl Os for Native {
     fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
         screen::frontmost().unwrap_or_default()
     }
+    fn visible_surfaces(
+        &self,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<Vec<cua_driver_core::capture_filter::InputSurface>, Refusal> {
+        screen::visible_surfaces(filter)
+    }
     fn browser_tabs(
         &self,
         query: &cua_driver_core::browser::tabs::BrowserQuery<'_>,

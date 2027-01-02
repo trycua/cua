@@ -60,6 +60,7 @@ pub(crate) fn decode<B: Os>(
         Menu => {
             let mut m = windows::Menu::parse(args, |pid| B::TARGETS?.menu?(pid))?;
             m.prompt = call.prompt;
+            m.automation_prompts = call.automation_prompts;
             N::Menu(m)
         }
         AgentDisplay | ParallelDrag | WindowReport => {
@@ -224,6 +225,7 @@ impl Menu {
             path,
             delivery,
             prompt,
+            automation_prompts: false,
         })
     }
 }
@@ -288,6 +290,7 @@ impl Call {
             transport: owner.map(str::to_owned),
             cursor_id: text("cursor_id"),
             prompt,
+            automation_prompts: false,
             pixels,
             delivery: DeliveryMode::from_args(args),
             desktop_scope,

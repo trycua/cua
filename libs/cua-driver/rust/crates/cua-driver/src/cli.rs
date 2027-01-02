@@ -619,6 +619,7 @@ mod tests {
                 "no-overlay",
                 "parent-liveness-stdio",
                 "pid-file",
+                "require-hook",
                 "socket",
             ]
         );

@@ -14,7 +14,8 @@
 //!
 //! Apple Events need the user's Automation consent for each target app. The
 //! permission is read first without asking. A target the user denied gets no
-//! event. One they were never asked about may make macOS ask.
+//! event. One they were never asked about may make macOS ask, which the host
+//! policy has to allow (`automation_prompts`): nobody may be there to answer.
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -182,12 +183,10 @@ fn script_error_refusal(stderr: &str, host_app: impl FnOnce() -> String) -> Scri
     }
 }
 
-pub(crate) fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), ScriptRefusal> {
-    check_permission(automation_permission(bundle_id), app_name, host_app_name)
-}
-
 fn check_permission(
     permission: AutomationPermission,
+    may_prompt: bool,
+    bundle_id: &str,
     app_name: &str,
     host_app: impl FnOnce() -> String,
 ) -> Result<(), ScriptRefusal> {
@@ -204,6 +203,21 @@ fn check_permission(
             code: "automation_failed",
             reason: format!("{app_name} is not running"),
         }),
+        AutomationPermission::NeedsConsent | AutomationPermission::Unknown(_) if !may_prompt => {
+            let detail = match permission {
+                AutomationPermission::Unknown(status) => format!(" (status {status})"),
+                _ => String::new(),
+            };
+            Err(ScriptRefusal {
+                code: "automation_consent_required",
+                reason: format!(
+                    "the user has not allowed {} to control {app_name} ({bundle_id}){detail}, and \
+                     the host policy turns the prompt off. Nothing was sent. The user can allow \
+                     it in System Settings > Privacy & Security > Automation",
+                    host_app()
+                ),
+            })
+        }
         _ => Ok(()),
     }
 }
@@ -227,8 +241,12 @@ pub fn valid_file_name(name: &str) -> bool {
 
 /// Rename the file or folder at `path` to `new_name` through Finder, then
 /// read the folder back. Returns the new path once it exists and the old
-/// name is gone.
-pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, ScriptRefusal> {
+/// name is gone. `may_prompt`: macOS may ask the user for consent first.
+pub fn finder_rename(
+    path: &Path,
+    new_name: &str,
+    may_prompt: bool,
+) -> Result<std::path::PathBuf, ScriptRefusal> {
     if !valid_file_name(new_name) {
         return Err(ScriptRefusal {
             code: "invalid_file_name",
@@ -259,7 +277,13 @@ pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, 
             ),
         });
     }
-    ensure_permitted(FINDER_BUNDLE_ID, "Finder")?;
+    check_permission(
+        automation_permission(FINDER_BUNDLE_ID),
+        may_prompt,
+        FINDER_BUNDLE_ID,
+        "Finder",
+        host_app_name,
+    )?;
     let path_text = path.to_string_lossy();
     run_script(
         FINDER_RENAME_SCRIPT,
@@ -378,9 +402,10 @@ pub fn save_document(
     bundle_id: &str,
     app_name: &str,
     path: &Path,
+    may_prompt: bool,
 ) -> Result<SavedDocument, ScriptRefusal> {
     let permission = automation_permission(bundle_id);
-    check_permission(permission, app_name, host_app_name)?;
+    check_permission(permission, may_prompt, bundle_id, app_name, host_app_name)?;
     let before = modified_time(path);
     let path_text = path.to_string_lossy();
     let result = run_script(
@@ -535,22 +560,29 @@ mod tests {
     }
 
     #[test]
-    fn only_a_denied_or_absent_target_is_refused_up_front() {
-        for (permission, expected) in [
-            (AutomationPermission::Granted, None),
-            (AutomationPermission::NeedsConsent, None),
-            (AutomationPermission::Unknown(-50), None),
-            (AutomationPermission::Denied, Some("automation_denied")),
-            (AutomationPermission::NotRunning, Some("automation_failed")),
-        ] {
-            let result = check_permission(permission, "TextEdit", || "Example Host".into());
-            assert_eq!(result.as_ref().err().map(|r| r.code), expected);
-            if expected == Some("automation_denied") {
-                let reason = result.unwrap_err().reason;
-                assert!(
-                    reason.contains("allow Example Host to control TextEdit"),
-                    "{reason}"
-                );
+    fn a_target_that_would_prompt_is_refused_unless_the_host_allows_prompts() {
+        use AutomationPermission::{Denied, Granted, NeedsConsent, NotRunning, Unknown};
+        for may_prompt in [false, true] {
+            let consent = (!may_prompt).then_some("automation_consent_required");
+            for (permission, expected) in [
+                (Granted, None),
+                (NeedsConsent, consent),
+                (Unknown(-50), consent),
+                (Denied, Some("automation_denied")),
+                (NotRunning, Some("automation_failed")),
+            ] {
+                let (bundle, host) = ("com.apple.TextEdit", || "Example Host".to_owned());
+                let result = check_permission(permission, may_prompt, bundle, "TextEdit", host);
+                assert_eq!(result.as_ref().err().map(|r| r.code), expected);
+                let Some(refused) = result.err().filter(|r| r.code != "automation_failed") else {
+                    continue;
+                };
+                for said in ["Example Host to control TextEdit", "Security > Automation"] {
+                    assert!(refused.reason.contains(said), "{}", refused.reason);
+                }
+                if permission == Unknown(-50) {
+                    assert!(refused.reason.contains("-50"), "{}", refused.reason);
+                }
             }
         }
     }
@@ -599,15 +631,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "a").unwrap();
         std::fs::write(dir.join("b.txt"), "b").unwrap();
-        let refused = finder_rename(&dir.join("a.txt"), "b.txt").unwrap_err();
+        let refused = finder_rename(&dir.join("a.txt"), "b.txt", false).unwrap_err();
         assert_eq!(refused.code, "name_taken");
         assert_eq!(
-            finder_rename(&dir.join("a.txt"), "x/y").unwrap_err().code,
+            finder_rename(&dir.join("a.txt"), "x/y", false)
+                .unwrap_err()
+                .code,
             "invalid_file_name"
         );
         // Renaming to the current name is already done; nothing is sent.
         assert_eq!(
-            finder_rename(&dir.join("a.txt"), "a.txt").unwrap(),
+            finder_rename(&dir.join("a.txt"), "a.txt", false).unwrap(),
             dir.join("a.txt")
         );
         std::fs::remove_dir_all(&dir).unwrap();

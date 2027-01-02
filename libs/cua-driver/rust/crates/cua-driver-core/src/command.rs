@@ -24,6 +24,9 @@ pub struct Call {
     pub(crate) transport: Option<String>,
     pub(crate) cursor_id: Option<String>,
     pub prompt: PromptInput,
+    /// Whether a script may make macOS ask for Automation consent. False
+    /// unless the host policy says otherwise.
+    pub automation_prompts: bool,
     pub delivery: DeliveryMode,
     pub pixels: Pixels,
     /// `scope:"desktop"`.

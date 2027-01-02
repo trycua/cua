@@ -606,6 +606,10 @@ pub struct ServeOptions {
     /// Exit when stdin closes, so the daemon never outlives its embedding host.
     #[arg(long, hide = true)]
     pub parent_liveness_stdio: bool,
+    /// Refuse every action until the app that embeds this daemon has attached
+    /// its policy hook. The same as require_hook in a policy file.
+    #[arg(long)]
+    pub require_hook: bool,
     #[command(flatten)]
     pub embedding: EmbeddingArgs,
     #[command(flatten)]

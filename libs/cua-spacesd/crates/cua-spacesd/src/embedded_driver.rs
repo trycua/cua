@@ -209,6 +209,8 @@ impl EmbeddedDriver {
             no_overlay: false,
             // Its stderr goes to cua-spacesd's log (inherit_stderr).
             capture_stderr: false,
+            require_hook: false,
+            policy_hook: None,
         })
         .map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {

@@ -454,7 +454,7 @@ fn background_unavailable(detail: String) -> Refusal {
 fn save_failure(message: &str, refusal: crate::apple_events::ScriptRefusal) -> Refusal {
     let detail = format!("{message}, and saving by script failed: {}", refusal.reason);
     match refusal.code {
-        "save_unconfirmed" | "automation_timeout" => {
+        "automation_consent_required" | "save_unconfirmed" | "automation_timeout" => {
             super::refuse::script_refused(refusal.code, detail)
         }
         _ => background_unavailable(detail),
@@ -982,12 +982,14 @@ fn press_in_background(
 /// Run a menu command without activating the app. A disabled Save goes through the app's scripting
 /// interface (TextEdit disables it in the background), and a Save is verified on disk. `make_key`
 /// makes the window key inside the app first and leaves it so, as a click would (CUA-1767).
+/// `may_prompt`: macOS may ask for Automation consent before that scripted Save.
 pub(super) async fn run_in_background(
     pid: i32,
     window_id: u32,
     mut path: Vec<String>,
     shortcut: Option<Combo>,
     make_key: bool,
+    may_prompt: bool,
 ) -> BackgroundRun {
     let document = spawn_blocking(move || document_path_of_window(pid, window_id))
         .await
@@ -1055,7 +1057,7 @@ pub(super) async fn run_in_background(
                 message,
             }),
             Some(file),
-        ) => save_by_script(pid, file, &message).await,
+        ) => save_by_script(pid, file, &message, may_prompt).await,
         (Err(BackgroundPressError::Disabled { message, .. }), _) => {
             Err(background_unavailable(message))
         }
@@ -1120,12 +1122,13 @@ async fn save_by_script(
     pid: i32,
     file: std::path::PathBuf,
     message: &str,
+    may_prompt: bool,
 ) -> Result<DeliveryOutcome, Refusal> {
     let app = crate::apps::get_app_name_for_pid(pid).unwrap_or_else(|| "the app".into());
     let (save_app, save_file) = (app.clone(), file.clone());
     let saved = spawn_blocking(move || {
         let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
-        crate::apple_events::save_document(&bundle_id, &save_app, &save_file)
+        crate::apple_events::save_document(&bundle_id, &save_app, &save_file, may_prompt)
     })
     .await;
     let saved = match saved {
@@ -1188,7 +1191,8 @@ impl Native {
             return Ok(Attempt::Fallback);
         }
         let path = menu.path.clone();
-        let run = run_in_background(pid, window_id, path, None, !app_in_front).await;
+        let may_prompt = menu.automation_prompts;
+        let run = run_in_background(pid, window_id, path, None, !app_in_front, may_prompt).await;
         run.said(None).map(Attempt::Done)
     }
 
@@ -1429,6 +1433,12 @@ mod tests {
             (
                 "automation_failed",
                 RefusalCode::BackgroundUnavailable,
+                Effect::Refused,
+            ),
+            // Not a disabled item either: a key would save all the same.
+            (
+                "automation_consent_required",
+                RefusalCode::PermissionDenied,
                 Effect::Refused,
             ),
         ] {

@@ -187,9 +187,9 @@ impl Native {
         let pid = field.pid;
         let sent = match &aim.route {
             Route::FileName(Some(path)) => {
-                let path = path.clone();
+                let (path, may_prompt) = (path.clone(), input.call.automation_prompts);
                 let rename = spawn_blocking(move || {
-                    let renamed = crate::apple_events::finder_rename(&path, &value);
+                    let renamed = crate::apple_events::finder_rename(&path, &value, may_prompt);
                     finder_rename_result(&path, &value, renamed)
                 });
                 rename.await.map_err(Refusal::task)?
@@ -419,7 +419,9 @@ fn finder_rename_result(
     let old = path.file_name().unwrap_or_default().to_string_lossy();
     let detail = format!("renaming \"{old}\" through Finder: {}", refused.reason);
     Err(match refused.code {
-        "automation_timeout" | "rename_unconfirmed" => script_refused(refused.code, detail),
+        "automation_consent_required" | "automation_timeout" | "rename_unconfirmed" => {
+            script_refused(refused.code, detail)
+        }
         _ => names_a_file(detail),
     })
 }
@@ -958,6 +960,11 @@ mod tests {
         assert_eq!(sent.record.effect, ActionEffect::Confirmed);
         for (cause, code, uncertain) in [
             ("automation_denied", RefusalCode::SetValueUnavailable, false),
+            (
+                "automation_consent_required",
+                RefusalCode::PermissionDenied,
+                false,
+            ),
             ("automation_timeout", RefusalCode::OperationFailed, true),
             ("rename_unconfirmed", RefusalCode::OperationFailed, true),
         ] {

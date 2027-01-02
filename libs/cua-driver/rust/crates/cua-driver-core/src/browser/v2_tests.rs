@@ -502,6 +502,39 @@ async fn an_unattached_browser_names_the_prepare_call_that_then_works() {
     assert!(!state.to_string().contains("\"page\""), "no CDP target ids");
 }
 
+/// A tab command carries opaque ids. The host needs to know whose tab it is.
+#[tokio::test]
+async fn the_host_is_told_which_browser_a_tab_command_reaches() {
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<crate::HostAction>>);
+    #[async_trait]
+    impl crate::HostPolicyHook for Seen {
+        async fn decide(&self, action: &crate::HostAction) -> crate::HostDecision {
+            self.0.lock().unwrap().push(action.clone());
+            crate::HostDecision::Allow
+        }
+    }
+    let f = fixture(CHROME, |_| {}).await;
+    let host = Arc::new(Seen::default());
+    f.engine.wire.set_policy_hook(host.clone()).unwrap();
+    let run = session("host");
+    let mut tab = f.tab(&run).await;
+    assert!(f.eval(&tab, "1").await.0);
+    // Another session's target, or none at all, is nobody's.
+    tab["session"] = json!(session("other"));
+    assert_eq!(
+        f.eval(&tab, "1").await.1["refusal"]["code"],
+        "browser_binding_stale"
+    );
+    let seen = host.0.lock().unwrap();
+    let reached: Vec<_> = seen
+        .iter()
+        .filter(|action| action.verb == "browser_cdp")
+        .map(|action| (action.pid, action.window_id))
+        .collect();
+    assert_eq!(reached, [(Some(PID as u32), Some(7)), (None, None)]);
+}
+
 #[tokio::test]
 async fn an_off_remote_debugging_setting_is_reported_with_the_user_s_step() {
     let f = fixture(CHROME, |os| os.ports.clear()).await;

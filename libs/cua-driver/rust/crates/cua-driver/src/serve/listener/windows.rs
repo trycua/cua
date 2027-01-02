@@ -132,11 +132,8 @@ impl Listener {
                 let _ = pipe.disconnect();
                 continue;
             }
-            let host_pid = std::env::var("CUA_DRIVER_EMBEDDED_HOST_PID")
-                .ok()
-                .and_then(|value| value.parse().ok());
             let is_embedded_host = cua_driver_core::embedded_mode()
-                && named_pipe_host_pid_is_authorized(host_pid, client_pid);
+                && client_pid.is_some_and(cua_driver_core::host_process::is_embedding_host);
             let (reader, writer) = tokio::io::split(pipe);
             return Ok(Client {
                 reader,
@@ -208,13 +205,9 @@ fn named_pipe_sid_is_authorized(expected: Option<&str>, actual: Option<&str>) ->
     matches!((expected, actual), (Some(expected), Some(actual)) if expected.eq_ignore_ascii_case(actual))
 }
 
-fn named_pipe_host_pid_is_authorized(expected: Option<u32>, actual: Option<u32>) -> bool {
-    matches!((expected, actual), (Some(expected), Some(actual)) if expected == actual)
-}
-
 #[cfg(test)]
 mod named_pipe_authentication_tests {
-    use super::{named_pipe_host_pid_is_authorized, named_pipe_sid_is_authorized};
+    use super::named_pipe_sid_is_authorized;
 
     #[test]
     fn missing_or_foreign_sid_is_rejected_before_request_parsing() {
@@ -228,14 +221,5 @@ mod named_pipe_authentication_tests {
             Some("S-1-5-21-1"),
             Some("s-1-5-21-1")
         ));
-    }
-
-    #[test]
-    fn missing_or_foreign_host_pid_cannot_bind_trusted_authority() {
-        assert!(!named_pipe_host_pid_is_authorized(None, Some(42)));
-        assert!(!named_pipe_host_pid_is_authorized(Some(42), None));
-        assert!(!named_pipe_host_pid_is_authorized(None, None));
-        assert!(!named_pipe_host_pid_is_authorized(Some(42), Some(43)));
-        assert!(named_pipe_host_pid_is_authorized(Some(42), Some(42)));
     }
 }

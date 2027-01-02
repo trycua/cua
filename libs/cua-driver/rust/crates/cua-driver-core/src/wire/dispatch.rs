@@ -202,6 +202,7 @@ impl<B: Os> Session<B> {
             PromptInput::allowed(self.policy.security_prompts),
             pixels,
         );
+        call.automation_prompts = self.policy.allows_automation_prompts();
         if B::PLATFORM == cua_driver_contract::Platform::Macos
             && matches!(operation, Some(Operation::TypeText | Operation::PressKey))
             && args.get("locked_input") == Some(&Value::Bool(true))

@@ -120,6 +120,7 @@ pub mod element_query;
 pub mod element_token;
 mod engine;
 pub mod health_report;
+pub mod host_process;
 pub mod image_defaults;
 pub mod image_utils;
 pub mod interactive_input;

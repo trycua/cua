@@ -359,6 +359,12 @@ impl Os for Native {
     ) -> Result<RawDesktop, Refusal> {
         screen::capture_display(display_id, cap, (!filter.is_empty()).then_some(filter))
     }
+    fn visible_surfaces(
+        &self,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<Vec<cua_driver_core::capture_filter::InputSurface>, Refusal> {
+        crate::capture::visibility::input_surfaces(filter)
+    }
     fn capture_isolated_window(
         &self,
         window: &observe::Window,

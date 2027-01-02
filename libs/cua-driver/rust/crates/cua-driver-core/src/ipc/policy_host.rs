@@ -134,6 +134,10 @@ impl Bridge {
         })
     }
 
+    pub fn is_required(&self) -> bool {
+        self.required
+    }
+
     pub fn is_attached(&self) -> bool {
         self.state.lock().unwrap().asks.is_some()
     }
@@ -256,43 +260,41 @@ async fn answer(
     hook: Arc<dyn HostPolicyHook>,
 ) -> Result<()> {
     // A prompt on screen must not hold up the rules for another session.
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut prompts = HashMap::new();
-    let (answers, mut ready) = mpsc::unbounded_channel();
+    let mut tasks = tokio::task::JoinSet::<Answer>::new();
+    let mut asked = HashMap::<u64, tokio::task::AbortHandle>::new();
     loop {
         tokio::select! {
-            Some(answer) = ready.recv() => {
-                send(&mut writer, &answer).await?;
-                while let Some(done) = tasks.try_join_next() {
-                    if done.is_err_and(|error| error.is_panic()) {
-                        bail!("the policy hook panicked");
-                    }
+            Some(done) = tasks.join_next() => match done {
+                Ok(answer) => {
+                    asked.remove(&answer.id());
+                    send(&mut writer, &answer).await?;
                 }
-            }
+                // Closing the channel refuses everything at once, instead of
+                // when each question runs out of time.
+                Err(error) if error.is_panic() => bail!("the policy hook panicked"),
+                // The daemon withdrew it.
+                Err(_) => {}
+            },
             line = lines.next() => {
                 let Some(line) = line? else { return Ok(()) };
-                let (hook, answers) = (hook.clone(), answers.clone());
-                match serde_json::from_slice(&line)? {
-                    Ask::Decide { id, action } => {
-                        tasks.spawn(async move {
-                            let decision = hook.decide(&action).await;
-                            let _ = answers.send(Answer::Decide { id, decision });
-                        });
-                    }
-                    Ask::Confirm { id, action, reason } => {
-                        let prompt = tasks.spawn(async move {
-                            let confirmed = hook.confirm(&action, &reason).await;
-                            let _ = answers.send(Answer::Confirm { id, confirmed });
-                        });
-                        prompts.retain(|_, prompt: &mut tokio::task::AbortHandle| !prompt.is_finished());
-                        prompts.insert(id, prompt);
-                    }
+                let hook = hook.clone();
+                let (id, task) = match serde_json::from_slice(&line)? {
+                    Ask::Decide { id, action } => (id, tasks.spawn(async move {
+                        let decision = hook.decide(&action).await;
+                        Answer::Decide { id, decision }
+                    })),
+                    Ask::Confirm { id, action, reason } => (id, tasks.spawn(async move {
+                        let confirmed = hook.confirm(&action, &reason).await;
+                        Answer::Confirm { id, confirmed }
+                    })),
                     Ask::Cancel { id } => {
-                        if let Some(prompt) = prompts.remove(&id) {
-                            prompt.abort();
+                        if let Some(task) = asked.remove(&id) {
+                            task.abort();
                         }
+                        continue;
                     }
-                }
+                };
+                asked.insert(id, task);
             }
         }
     }
@@ -337,13 +339,20 @@ mod tests {
     }
 
     fn connect(bridge: &Arc<Bridge>) -> [tokio::task::JoinHandle<Result<()>>; 2] {
+        connect_with(bridge, Arc::new(Rules))
+    }
+
+    fn connect_with(
+        bridge: &Arc<Bridge>,
+        hook: Arc<dyn HostPolicyHook>,
+    ) -> [tokio::task::JoinHandle<Result<()>>; 2] {
         let (daemon, host) = tokio::io::duplex(1 << 16);
         let (reader, writer) = tokio::io::split(daemon);
         let seat = bridge.claim().unwrap();
         let served = tokio::spawn(seat.serve(BufReader::new(reader), writer));
         let (reader, writer) = tokio::io::split(host);
         let lines = Lines::new(BufReader::new(reader), MAX_REPLY);
-        [served, tokio::spawn(answer(lines, writer, Arc::new(Rules)))]
+        [served, tokio::spawn(answer(lines, writer, hook))]
     }
 
     fn typed(text: Option<&str>) -> HostAction {
@@ -408,6 +417,75 @@ mod tests {
 
         // It may come back.
         let _tasks = connect(&bridge);
+        assert_eq!(bridge.decide(&typed(None)).await, HostDecision::Allow);
+    }
+
+    /// Time is paused: waiting out either limit would show as elapsed time.
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_that_panics_refuses_at_once() {
+        struct Broken(bool);
+        #[async_trait]
+        impl HostPolicyHook for Broken {
+            async fn decide(&self, _: &HostAction) -> HostDecision {
+                assert!(!self.0, "the rules are broken");
+                HostDecision::Allow
+            }
+            async fn confirm(&self, _: &HostAction, _: &str) -> bool {
+                panic!("the prompt is broken")
+            }
+        }
+        for in_decide in [true, false] {
+            let bridge = Bridge::new(true);
+            let [served, host] = connect_with(&bridge, Arc::new(Broken(in_decide)));
+            let started = tokio::time::Instant::now();
+            if in_decide {
+                let decision = bridge.decide(&typed(None)).await;
+                assert!(matches!(decision, HostDecision::Deny { .. }));
+            } else {
+                assert!(!bridge.confirm(&typed(None), "typing").await);
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let error = host.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("panicked"), "{error}");
+            served.await.unwrap().unwrap();
+            assert!(!bridge.is_attached());
+        }
+    }
+
+    /// The caller gave up, so the rules need not finish either.
+    #[tokio::test]
+    async fn a_withdrawn_decision_stops_the_rule_check() {
+        #[derive(Default)]
+        struct Slow {
+            open: AtomicUsize,
+        }
+        struct Open<'a>(&'a AtomicUsize);
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait]
+        impl HostPolicyHook for Slow {
+            async fn decide(&self, action: &HostAction) -> HostDecision {
+                if action.text.is_some() {
+                    self.open.fetch_add(1, Ordering::SeqCst);
+                    let _open = Open(&self.open);
+                    std::future::pending::<()>().await;
+                }
+                HostDecision::Allow
+            }
+        }
+        let bridge = Bridge::new(true);
+        let slow = Arc::new(Slow::default());
+        let _tasks = connect_with(&bridge, slow.clone());
+        let waiting = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.decide(&typed(Some("slow"))).await }
+        });
+        until(|| slow.open.load(Ordering::SeqCst) == 1).await;
+        waiting.abort();
+        until(|| slow.open.load(Ordering::SeqCst) == 0).await;
         assert_eq!(bridge.decide(&typed(None)).await, HostDecision::Allow);
     }
 

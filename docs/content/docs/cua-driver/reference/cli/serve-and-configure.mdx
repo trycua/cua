@@ -342,6 +342,7 @@ cua-driver serve [OPTIONS]
 | <span id="cua-driver-serve--pid-file"></span>`--pid-file` | path |  | Override the pid-file path. |
 | <span id="cua-driver-serve--host-bundle-id"></span>`--host-bundle-id` | string |  | Host bundle id label echoed in check_permissions output (embedded mode). |
 | <span id="cua-driver-serve--idle-hide-ms"></span>`--idle-hide-ms` | number |  | How long an idle agent cursor stays visible, in milliseconds. 0 never hides it. |
+| <span id="cua-driver-serve--require-hook"></span>`--require-hook` | boolean | `false` | Refuse every action until the app that embeds this daemon has attached its policy hook. The same as require_hook in a policy file. |
 | <span id="cua-driver-serve--embedded"></span>`--embedded` | boolean | `false` | Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1. |
 | <span id="cua-driver-serve--no-overlay"></span>`--no-overlay` | boolean | `false` | Disable the agent cursor overlay for this runtime. |
 

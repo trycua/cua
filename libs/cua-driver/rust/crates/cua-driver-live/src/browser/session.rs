@@ -207,6 +207,9 @@ pub(super) fn is_forbidden(error: &anyhow::Error) -> bool {
                 "bounded_resource_outside_manifest"
                     | "browser_origin_outside_scope"
                     | "permission_denied"
+                    | "denied_by_host"
+                    | "confirmation_required"
+                    | "excluded_app_blocked"
             )
     })
 }

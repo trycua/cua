@@ -21,9 +21,9 @@
 #endif
 
 
-#define CUA_DRIVER_ABI_MAJOR 1
+#define CUA_DRIVER_ABI_MAJOR 2
 
-#define CUA_DRIVER_ABI_MINOR 4
+#define CUA_DRIVER_ABI_MINOR 0
 
 #define CUA_DRIVER_ABI_PATCH 0
 

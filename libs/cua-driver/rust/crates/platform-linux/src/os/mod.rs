@@ -179,6 +179,12 @@ impl Os for Native {
     ) -> Result<RawDesktop, Refusal> {
         screen::capture_display(display_id, (!filter.is_empty()).then_some(filter))
     }
+    fn visible_surfaces(
+        &self,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<Vec<cua_driver_core::capture_filter::InputSurface>, Refusal> {
+        screen::visible_surfaces(filter)
+    }
     fn browser_tabs(
         &self,
         query: &cua_driver_core::browser::tabs::BrowserQuery<'_>,

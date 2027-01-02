@@ -27,8 +27,8 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 
-pub const CUA_DRIVER_ABI_MAJOR: u16 = 1;
-pub const CUA_DRIVER_ABI_MINOR: u16 = 4;
+pub const CUA_DRIVER_ABI_MAJOR: u16 = 2;
+pub const CUA_DRIVER_ABI_MINOR: u16 = 0;
 pub const CUA_DRIVER_ABI_PATCH: u16 = 0;
 
 #[repr(C)]
@@ -1816,13 +1816,13 @@ mod tests {
         assert_eq!(CuaDriverStatus::Ok as i32, 0);
         assert_eq!(CuaDriverStatus::Panic as i32, 7);
         assert_eq!(CuaDriverStatus::RuntimeConflict as i32, 8);
-        assert!(cua_driver_abi_is_compatible_v1(1, 0));
-        assert!(cua_driver_abi_is_compatible_v1(1, 1));
-        assert!(cua_driver_abi_is_compatible_v1(1, 2));
-        assert!(cua_driver_abi_is_compatible_v1(1, 3));
-        assert!(cua_driver_abi_is_compatible_v1(1, 4));
-        assert!(!cua_driver_abi_is_compatible_v1(1, 5));
-        assert!(!cua_driver_abi_is_compatible_v1(2, 0));
+        assert!(cua_driver_abi_is_compatible_v1(2, 0));
+        assert!(!cua_driver_abi_is_compatible_v1(2, 1));
+        assert!(!cua_driver_abi_is_compatible_v1(3, 0));
+        // ABI 1 callers may pass options that no longer exist.
+        for minor in 0..=4 {
+            assert!(!cua_driver_abi_is_compatible_v1(1, minor));
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1870,8 +1870,8 @@ mod tests {
         let header = include_str!("../../../include/cua_driver_abi.h");
         assert!(header.contains("Do not edit"));
         for declaration in [
-            "#define CUA_DRIVER_ABI_MAJOR 1",
-            "#define CUA_DRIVER_ABI_MINOR 4",
+            "#define CUA_DRIVER_ABI_MAJOR 2",
+            "#define CUA_DRIVER_ABI_MINOR 0",
             "#define CUA_DRIVER_ABI_PATCH 0",
             "CUA_DRIVER_STATUS_OK = 0",
             "CUA_DRIVER_STATUS_INVALID_ARGUMENT = 1",

@@ -298,6 +298,13 @@ export type DriverPolicy = {
      * disposable machine.
      */
     securityPrompts: boolean,
+    /**
+     * Scripting another app on macOS when the system would first ask the user
+     * for Automation consent. Off unless set, because this application owns
+     * its permission prompts: such a call is refused as
+     * `automation_consent_required`.
+     */
+    automationPrompts?: boolean,
     disabledTools: Array<string>,
     excludedApps?: ExcludedAppsPolicy
 }
@@ -311,6 +318,7 @@ export const DriverPolicy = (() => {
         foreground: true,
         existingBrowserProfiles: true,
         securityPrompts: false,
+        automationPrompts: undefined,
         disabledTools: [],
         excludedApps: undefined
     });
@@ -333,6 +341,7 @@ const FfiConverterTypeDriverPolicy = (() => {
                 foreground: FfiConverterBool.read(from),
                 existingBrowserProfiles: FfiConverterBool.read(from),
                 securityPrompts: FfiConverterBool.read(from),
+                automationPrompts: FfiConverterOptionalBoolean.read(from),
                 disabledTools: FfiConverterSequenceString.read(from),
                 excludedApps: FfiConverterOptionalTypeExcludedAppsPolicy.read(from)
             };
@@ -342,6 +351,7 @@ const FfiConverterTypeDriverPolicy = (() => {
             FfiConverterBool.write(value.foreground, into);
             FfiConverterBool.write(value.existingBrowserProfiles, into);
             FfiConverterBool.write(value.securityPrompts, into);
+            FfiConverterOptionalBoolean.write(value.automationPrompts, into);
             FfiConverterSequenceString.write(value.disabledTools, into);
             FfiConverterOptionalTypeExcludedAppsPolicy.write(value.excludedApps, into);
         }
@@ -350,6 +360,7 @@ const FfiConverterTypeDriverPolicy = (() => {
              FfiConverterBool.allocationSize(value.foreground) +
              FfiConverterBool.allocationSize(value.existingBrowserProfiles) +
              FfiConverterBool.allocationSize(value.securityPrompts) +
+             FfiConverterOptionalBoolean.allocationSize(value.automationPrompts) +
              FfiConverterSequenceString.allocationSize(value.disabledTools) +
              FfiConverterOptionalTypeExcludedAppsPolicy.allocationSize(value.excludedApps);
 
@@ -1171,6 +1182,570 @@ const FfiConverterTypeEmbeddedDriverExit = (() => {
     return new FFIConverter();
 })();
 
+
+// Enum: DriverPolicyDecision
+export enum DriverPolicyDecision_Tags {
+    Allow = "Allow",
+    Deny = "Deny",
+    RequireConfirmation = "RequireConfirmation"
+}
+export const DriverPolicyDecision = (() => {
+
+    type Allow__interface = {
+        tag: DriverPolicyDecision_Tags.Allow
+    };
+    class Allow_ extends UniffiEnum implements Allow__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "DriverPolicyDecision";
+        readonly tag = DriverPolicyDecision_Tags.Allow;
+        constructor() {
+            super("DriverPolicyDecision", "Allow");
+        }
+
+        static new(): Allow_ {
+            return new Allow_();
+        }
+
+        static instanceOf(obj: any): obj is Allow_ {
+            return obj.tag === DriverPolicyDecision_Tags.Allow;
+        }
+
+    }
+
+    type Deny__interface = {
+        tag: DriverPolicyDecision_Tags.Deny;
+        inner:
+Readonly<{reason: string}>
+    };
+    class Deny_ extends UniffiEnum implements Deny__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "DriverPolicyDecision";
+        readonly tag = DriverPolicyDecision_Tags.Deny;
+        readonly inner:
+Readonly<{reason: string}>;
+        constructor(
+inner: {reason: string }) {
+            super("DriverPolicyDecision", "Deny");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {reason: string }): Deny_ {
+            return new Deny_(inner);
+        }
+
+        static instanceOf(obj: any): obj is Deny_ {
+            return obj.tag === DriverPolicyDecision_Tags.Deny;
+        }
+
+    }
+
+    type RequireConfirmation__interface = {
+        tag: DriverPolicyDecision_Tags.RequireConfirmation;
+        inner:
+Readonly<{reason: string}>
+    };
+    /**
+     * The driver calls [`DriverPolicyHook::confirm`] before it acts.
+     */
+    class RequireConfirmation_ extends UniffiEnum implements RequireConfirmation__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "DriverPolicyDecision";
+        readonly tag = DriverPolicyDecision_Tags.RequireConfirmation;
+        readonly inner:
+Readonly<{reason: string}>;
+        constructor(
+inner: {reason: string }) {
+            super("DriverPolicyDecision", "RequireConfirmation");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {reason: string }): RequireConfirmation_ {
+            return new RequireConfirmation_(inner);
+        }
+
+        static instanceOf(obj: any): obj is RequireConfirmation_ {
+            return obj.tag === DriverPolicyDecision_Tags.RequireConfirmation;
+        }
+
+    }
+
+    function instanceOf(obj: any): obj is DriverPolicyDecision {
+        return obj[uniffiTypeNameSymbol] === "DriverPolicyDecision";
+    }
+
+    return Object.freeze({
+        instanceOf,
+  Allow: Allow_,
+  Deny: Deny_,
+  RequireConfirmation: RequireConfirmation_
+    });
+
+})();
+export type DriverPolicyDecision = InstanceType<
+    typeof DriverPolicyDecision['Allow' | 'Deny' | 'RequireConfirmation']
+>;
+
+// FfiConverter for enum DriverPolicyDecision
+const FfiConverterTypeDriverPolicyDecision = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = DriverPolicyDecision;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return new DriverPolicyDecision.Allow();
+                case 2: return new DriverPolicyDecision.Deny({reason: FfiConverterString.read(from) });
+                case 3: return new DriverPolicyDecision.RequireConfirmation({reason: FfiConverterString.read(from) });
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value.tag) {
+                case DriverPolicyDecision_Tags.Allow: {
+                    ordinalConverter.write(1, into);
+                    return;
+                }
+                case DriverPolicyDecision_Tags.Deny: {
+                    ordinalConverter.write(2, into);
+                    const inner = value.inner;
+                    FfiConverterString.write(inner.reason, into);
+                    return;
+                }
+                case DriverPolicyDecision_Tags.RequireConfirmation: {
+                    ordinalConverter.write(3, into);
+                    const inner = value.inner;
+                    FfiConverterString.write(inner.reason, into);
+                    return;
+                }
+                default:
+                    // Throwing from here means that DriverPolicyDecision_Tags hasn't matched an ordinal.
+                    throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        allocationSize(value: TypeName): number {
+            switch (value.tag) {
+                case DriverPolicyDecision_Tags.Allow: {
+                    return ordinalConverter.allocationSize(1);
+                }
+                case DriverPolicyDecision_Tags.Deny: {
+                    const inner = value.inner;
+                    let size = ordinalConverter.allocationSize(2);
+                    size += FfiConverterString.allocationSize(inner.reason);
+                    return size;
+                }
+                case DriverPolicyDecision_Tags.RequireConfirmation: {
+                    const inner = value.inner;
+                    let size = ordinalConverter.allocationSize(3);
+                    size += FfiConverterString.allocationSize(inner.reason);
+                    return size;
+                }
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+    }
+    return new FFIConverter();
+})();
+
+
+// Error type: DriverPolicyHookError
+export enum DriverPolicyHookError_Tags {
+    Failed = "Failed"
+}
+export const DriverPolicyHookError = (() => {
+
+    type Failed__interface = {
+        tag: DriverPolicyHookError_Tags.Failed;
+        inner:
+Readonly<{reason: string}>
+    };
+    class Failed_ extends UniffiError implements Failed__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "DriverPolicyHookError";
+        readonly tag = DriverPolicyHookError_Tags.Failed;
+        readonly inner:
+Readonly<{reason: string}>;
+        constructor(
+inner: {reason: string }) {
+            super("DriverPolicyHookError", "Failed");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {reason: string }): Failed_ {
+            return new Failed_(inner);
+        }
+
+        static instanceOf(obj: any): obj is Failed_ {
+            return obj.tag === DriverPolicyHookError_Tags.Failed;
+        }
+        static hasInner(obj: any): obj is Failed_ {
+            return Failed_.instanceOf(obj);
+        }
+
+        static getInner(obj: Failed_):
+Readonly<{reason: string}> {
+            return obj.inner;
+        }
+
+    }
+
+    function instanceOf(obj: any): obj is DriverPolicyHookError {
+        return obj[uniffiTypeNameSymbol] === "DriverPolicyHookError";
+    }
+
+    return Object.freeze({
+        instanceOf,
+  Failed: Failed_
+    });
+
+})();
+export type DriverPolicyHookError = InstanceType<
+    typeof DriverPolicyHookError['Failed']
+>;
+
+// FfiConverter for enum DriverPolicyHookError
+const FfiConverterTypeDriverPolicyHookError = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = DriverPolicyHookError;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return new DriverPolicyHookError.Failed({reason: FfiConverterString.read(from) });
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value.tag) {
+                case DriverPolicyHookError_Tags.Failed: {
+                    ordinalConverter.write(1, into);
+                    const inner = value.inner;
+                    FfiConverterString.write(inner.reason, into);
+                    return;
+                }
+                default:
+                    // Throwing from here means that DriverPolicyHookError_Tags hasn't matched an ordinal.
+                    throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        allocationSize(value: TypeName): number {
+            switch (value.tag) {
+                case DriverPolicyHookError_Tags.Failed: {
+                    const inner = value.inner;
+                    let size = ordinalConverter.allocationSize(1);
+                    size += FfiConverterString.allocationSize(inner.reason);
+                    return size;
+                }
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * A trusted application's rules for its driver. An error refuses the action.
+ */
+export interface DriverPolicyHook {
+
+    decide(action: DriverPolicyAction, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<DriverPolicyDecision>;
+/**
+ * Ask a person about a held action. Return false when nobody can answer.
+ */
+    confirm(action: DriverPolicyAction, reason: string, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<boolean>;
+}
+
+
+/**
+ * A trusted application's rules for its driver. An error refuses the action.
+ */
+export class DriverPolicyHookImpl extends UniffiAbstractObject implements DriverPolicyHook {
+
+    readonly [uniffiTypeNameSymbol] = "DriverPolicyHookImpl";
+    readonly [destructorGuardSymbol]: UniffiGcObject;
+    readonly [pointerLiteralSymbol]: UniffiHandle;
+    // No primary constructor declared for this class.
+private constructor(pointer: UniffiHandle) {
+    super();
+    this[pointerLiteralSymbol] = pointer;
+    this[destructorGuardSymbol] = uniffiTypeDriverPolicyHookImplObjectFactory.bless(pointer);
+}
+
+
+
+
+    async decide(action: DriverPolicyAction, asyncOpts_?: { signal: AbortSignal }): Promise<DriverPolicyDecision> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_method_driverpolicyhook_decide(
+                    uniffiTypeDriverPolicyHookImplObjectFactory.clonePointer(this),FfiConverterTypeDriverPolicyAction.lower(action, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // FFI symbol returns the future handle (u64), and the user-level
+            // RustBuffer comes back via the shared `rust_future_complete_*`
+            // export. The bytes the runtime hands back must be deserialized
+            // here using the per-callable return-type converter.
+            /*liftFunc:*/ FfiConverterTypeDriverPolicyDecision.lift.bind(FfiConverterTypeDriverPolicyDecision),
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeDriverPolicyHookError.lift.bind(FfiConverterTypeDriverPolicyHookError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * Ask a person about a held action. Return false when nobody can answer.
+ */
+    async confirm(action: DriverPolicyAction, reason: string, asyncOpts_?: { signal: AbortSignal }): Promise<boolean> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().uniffi_cua_driver_sdk_fn_method_driverpolicyhook_confirm(
+                    uniffiTypeDriverPolicyHookImplObjectFactory.clonePointer(this),FfiConverterTypeDriverPolicyAction.lower(action, nativeModule().rustbuffer_alloc),FfiConverterString.lower(reason, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_i8,
+            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_i8,
+            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_i8,
+            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_i8,
+            // Async returns always go through the JS-side converter: the
+            // FFI symbol returns the future handle (u64), and the user-level
+            // RustBuffer comes back via the shared `rust_future_complete_*`
+            // export. The bytes the runtime hands back must be deserialized
+            // here using the per-callable return-type converter.
+            /*liftFunc:*/ FfiConverterBool.lift.bind(FfiConverterBool),
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeDriverPolicyHookError.lift.bind(FfiConverterTypeDriverPolicyHookError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+
+    uniffiDestroy(): void {
+        const ptr = (this as any)[destructorGuardSymbol];
+        if (ptr !== undefined) {
+            const pointer = uniffiTypeDriverPolicyHookImplObjectFactory.pointer(this);
+            uniffiTypeDriverPolicyHookImplObjectFactory.freePointer(pointer);
+            uniffiTypeDriverPolicyHookImplObjectFactory.unbless(ptr);
+            delete (this as any)[destructorGuardSymbol];
+        }
+    }
+
+    static instanceOf(obj_: any): obj_ is DriverPolicyHookImpl {
+        return uniffiTypeDriverPolicyHookImplObjectFactory.isConcreteType(obj_);
+    }
+
+
+}
+
+const uniffiTypeDriverPolicyHookImplObjectFactory: UniffiObjectFactory<DriverPolicyHook> = (() => {
+
+    /// <reference lib="es2021" />
+    const registry = typeof FinalizationRegistry !== 'undefined' ? new FinalizationRegistry<UniffiHandle>((heldValue: UniffiHandle) => {
+        uniffiTypeDriverPolicyHookImplObjectFactory.freePointer(heldValue);
+    }) : null;
+
+    return {
+    create(pointer: UniffiHandle): DriverPolicyHook {
+        const instance = Object.create(DriverPolicyHookImpl.prototype);
+        instance[pointerLiteralSymbol] = pointer;
+        instance[destructorGuardSymbol] = this.bless(pointer);
+        instance[uniffiTypeNameSymbol] = "DriverPolicyHookImpl";
+        return instance;
+    },
+
+
+    bless(p: UniffiHandle): UniffiGcObject {
+        const ptr = {
+            p, // make sure this object doesn't get optimized away.
+            markDestroyed: () => undefined,
+        };
+        if (registry) {
+            registry.register(ptr, p, ptr);
+        }
+        return ptr;
+    },
+
+    unbless(ptr_: UniffiGcObject) {
+        if (registry) {
+            registry.unregister(ptr_);
+        }
+    },
+
+    pointer(obj_: DriverPolicyHook): UniffiHandle {
+        if ((obj_ as any)[destructorGuardSymbol] === undefined) {
+            throw new UniffiInternalError.UnexpectedNullPointer();
+        }
+        return (obj_ as any)[pointerLiteralSymbol];
+    },
+
+    clonePointer(obj_: DriverPolicyHook): UniffiHandle {
+        const pointer = this.pointer(obj_);
+        return uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_clone_driverpolicyhook(pointer, callStatus),
+            /*liftString:*/ FfiConverterString.lift
+        );
+    },
+
+    freePointer(pointer: UniffiHandle): void {
+        uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_free_driverpolicyhook(pointer, callStatus),
+            /*liftString:*/ FfiConverterString.lift
+        );
+    },
+
+    isConcreteType(obj_: any): obj_ is DriverPolicyHook {
+        return obj_[destructorGuardSymbol] && obj_[uniffiTypeNameSymbol] === "DriverPolicyHookImpl";
+    },
+}})();
+const FfiConverterTypeDriverPolicyHook = new FfiConverterObjectWithCallbacks(uniffiTypeDriverPolicyHookImplObjectFactory);
+
+// Add a vtable for the callbacks that go in DriverPolicyHook.
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+const uniffiCallbackInterfaceDriverPolicyHook: { vtable: any; register: () => void; } = {
+    // Create the VTable using a series of closures.
+    // ts automatically converts these into C callback functions.
+    vtable: {
+        decide: (
+            uniffiHandle: bigint,
+            action: Uint8Array,
+            uniffiFutureCallback: UniffiForeignFutureCompleterustBuffer,
+            uniffiCallbackData: bigint) => {
+            const uniffiMakeCall =
+            async (signal: AbortSignal)
+            : Promise<DriverPolicyDecision> => {
+                const jsCallback = FfiConverterTypeDriverPolicyHook.lift(uniffiHandle);
+                return await jsCallback.decide(
+                    FfiConverterTypeDriverPolicyAction.lift(action), { signal }
+                )
+            };
+            const uniffiHandleSuccess = (returnValue: DriverPolicyDecision) => {
+                uniffiFutureCallback.call(
+                    uniffiFutureCallback,
+                    uniffiCallbackData,
+                    /* UniffiForeignFutureResultRustBuffer */{
+                        return_value: FfiConverterTypeDriverPolicyDecision.lower(returnValue, nativeModule().rustbuffer_alloc),
+                        call_status: uniffiCaller.createCallStatus()
+                    }
+                );
+            };
+            const uniffiHandleError = (code: number, errorBuf: UniffiByteArray) => {
+                uniffiFutureCallback.call(
+                    uniffiFutureCallback,
+                    uniffiCallbackData,
+                    /* UniffiForeignFutureResultRustBuffer */{
+                        return_value: /*empty*/ new Uint8Array(0),
+                        // TODO create callstatus with error.
+                        call_status: uniffiCaller.createErrorStatus(code, errorBuf),
+                    }
+                );
+            };
+            const uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
+                /*makeCall:*/ uniffiMakeCall,
+                /*handleSuccess:*/ uniffiHandleSuccess,
+                /*handleError:*/ uniffiHandleError,
+                /*isErrorType:*/ DriverPolicyHookError.instanceOf,
+                /*lowerError:*/ FfiConverterTypeDriverPolicyHookError.lower.bind(FfiConverterTypeDriverPolicyHookError),
+                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
+                /*alloc:*/ nativeModule().rustbuffer_alloc,
+            );
+            return uniffiForeignFuture;
+        },
+        confirm: (
+            uniffiHandle: bigint,
+            action: Uint8Array,
+            reason: Uint8Array,
+            uniffiFutureCallback: UniffiForeignFutureCompletei8,
+            uniffiCallbackData: bigint) => {
+            const uniffiMakeCall =
+            async (signal: AbortSignal)
+            : Promise<boolean> => {
+                const jsCallback = FfiConverterTypeDriverPolicyHook.lift(uniffiHandle);
+                return await jsCallback.confirm(
+                    FfiConverterTypeDriverPolicyAction.lift(action),
+                    FfiConverterString.lift(reason), { signal }
+                )
+            };
+            const uniffiHandleSuccess = (returnValue: boolean) => {
+                uniffiFutureCallback.call(
+                    uniffiFutureCallback,
+                    uniffiCallbackData,
+                    /* UniffiForeignFutureResultI8 */{
+                        return_value: FfiConverterBool.lower(returnValue, nativeModule().rustbuffer_alloc),
+                        call_status: uniffiCaller.createCallStatus()
+                    }
+                );
+            };
+            const uniffiHandleError = (code: number, errorBuf: UniffiByteArray) => {
+                uniffiFutureCallback.call(
+                    uniffiFutureCallback,
+                    uniffiCallbackData,
+                    /* UniffiForeignFutureResultI8 */{
+                        return_value: 0,
+                        // TODO create callstatus with error.
+                        call_status: uniffiCaller.createErrorStatus(code, errorBuf),
+                    }
+                );
+            };
+            const uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
+                /*makeCall:*/ uniffiMakeCall,
+                /*handleSuccess:*/ uniffiHandleSuccess,
+                /*handleError:*/ uniffiHandleError,
+                /*isErrorType:*/ DriverPolicyHookError.instanceOf,
+                /*lowerError:*/ FfiConverterTypeDriverPolicyHookError.lower.bind(FfiConverterTypeDriverPolicyHookError),
+                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
+                /*alloc:*/ nativeModule().rustbuffer_alloc,
+            );
+            return uniffiForeignFuture;
+        },
+        uniffi_free: (uniffiHandle: UniffiHandle): void => {
+            // this will throw a stale handle error if the handle isn't found.
+            FfiConverterTypeDriverPolicyHook.drop(uniffiHandle);
+        },
+        uniffi_clone: (uniffiHandle: UniffiHandle): UniffiHandle => {
+            return FfiConverterTypeDriverPolicyHook.clone(uniffiHandle);
+        }
+    },
+    register: () => {nativeModule().uniffi_cua_driver_sdk_fn_init_callback_vtable_driverpolicyhook(
+            uniffiCallbackInterfaceDriverPolicyHook.vtable
+        );
+    },
+};
+
 export type EmbeddedDriverHostOptions = {
     binaryPath: string,
     hostBundleId: string,
@@ -1180,7 +1755,17 @@ export type EmbeddedDriverHostOptions = {
     environment: Array<EmbeddedEnvironmentVariable>,
     inheritStderr: boolean,
     noOverlay: boolean,
-    captureStderr: boolean
+    captureStderr: boolean,
+    /**
+     * Refuse every action until a policy hook is attached, from the first
+     * moment the daemon listens. For a host that attaches one itself.
+     */
+    requireHook: boolean,
+    /**
+     * This application's rules, asked about every action. `start` attaches
+     * it before it returns, and nothing runs without it (`require_hook`).
+     */
+    policyHook?: DriverPolicyHook
 }
 
 /**
@@ -1189,7 +1774,9 @@ export type EmbeddedDriverHostOptions = {
 export const EmbeddedDriverHostOptions = (() => {
     const defaults = () => ({
         noOverlay: false,
-        captureStderr: false
+        captureStderr: false,
+        requireHook: false,
+        policyHook: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<EmbeddedDriverHostOptions, ReturnType<typeof defaults>>(defaults);
@@ -1214,7 +1801,9 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
                 environment: FfiConverterSequenceTypeEmbeddedEnvironmentVariable.read(from),
                 inheritStderr: FfiConverterBool.read(from),
                 noOverlay: FfiConverterBool.read(from),
-                captureStderr: FfiConverterBool.read(from)
+                captureStderr: FfiConverterBool.read(from),
+                requireHook: FfiConverterBool.read(from),
+                policyHook: FfiConverterOptionalTypeDriverPolicyHook.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -1227,6 +1816,8 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
             FfiConverterBool.write(value.inheritStderr, into);
             FfiConverterBool.write(value.noOverlay, into);
             FfiConverterBool.write(value.captureStderr, into);
+            FfiConverterBool.write(value.requireHook, into);
+            FfiConverterOptionalTypeDriverPolicyHook.write(value.policyHook, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.binaryPath) +
@@ -1237,7 +1828,9 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
              FfiConverterSequenceTypeEmbeddedEnvironmentVariable.allocationSize(value.environment) +
              FfiConverterBool.allocationSize(value.inheritStderr) +
              FfiConverterBool.allocationSize(value.noOverlay) +
-             FfiConverterBool.allocationSize(value.captureStderr);
+             FfiConverterBool.allocationSize(value.captureStderr) +
+             FfiConverterBool.allocationSize(value.requireHook) +
+             FfiConverterOptionalTypeDriverPolicyHook.allocationSize(value.policyHook);
 
         }
     };
@@ -3053,279 +3646,6 @@ const FfiConverterTypeDriverExecutionMode = (() => {
         }
         allocationSize(value: TypeName): number {
             return ordinalConverter.allocationSize(0);
-        }
-    }
-    return new FFIConverter();
-})();
-
-
-// Enum: DriverPolicyDecision
-export enum DriverPolicyDecision_Tags {
-    Allow = "Allow",
-    Deny = "Deny",
-    RequireConfirmation = "RequireConfirmation"
-}
-export const DriverPolicyDecision = (() => {
-
-    type Allow__interface = {
-        tag: DriverPolicyDecision_Tags.Allow
-    };
-    class Allow_ extends UniffiEnum implements Allow__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "DriverPolicyDecision";
-        readonly tag = DriverPolicyDecision_Tags.Allow;
-        constructor() {
-            super("DriverPolicyDecision", "Allow");
-        }
-
-        static new(): Allow_ {
-            return new Allow_();
-        }
-
-        static instanceOf(obj: any): obj is Allow_ {
-            return obj.tag === DriverPolicyDecision_Tags.Allow;
-        }
-
-    }
-
-    type Deny__interface = {
-        tag: DriverPolicyDecision_Tags.Deny;
-        inner:
-Readonly<{reason: string}>
-    };
-    class Deny_ extends UniffiEnum implements Deny__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "DriverPolicyDecision";
-        readonly tag = DriverPolicyDecision_Tags.Deny;
-        readonly inner:
-Readonly<{reason: string}>;
-        constructor(
-inner: {reason: string }) {
-            super("DriverPolicyDecision", "Deny");
-
-            this.inner = Object.freeze(inner);
-        }
-        static new(
-inner: {reason: string }): Deny_ {
-            return new Deny_(inner);
-        }
-
-        static instanceOf(obj: any): obj is Deny_ {
-            return obj.tag === DriverPolicyDecision_Tags.Deny;
-        }
-
-    }
-
-    type RequireConfirmation__interface = {
-        tag: DriverPolicyDecision_Tags.RequireConfirmation;
-        inner:
-Readonly<{reason: string}>
-    };
-    /**
-     * The driver calls [`DriverPolicyHook::confirm`] before it acts.
-     */
-    class RequireConfirmation_ extends UniffiEnum implements RequireConfirmation__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "DriverPolicyDecision";
-        readonly tag = DriverPolicyDecision_Tags.RequireConfirmation;
-        readonly inner:
-Readonly<{reason: string}>;
-        constructor(
-inner: {reason: string }) {
-            super("DriverPolicyDecision", "RequireConfirmation");
-
-            this.inner = Object.freeze(inner);
-        }
-        static new(
-inner: {reason: string }): RequireConfirmation_ {
-            return new RequireConfirmation_(inner);
-        }
-
-        static instanceOf(obj: any): obj is RequireConfirmation_ {
-            return obj.tag === DriverPolicyDecision_Tags.RequireConfirmation;
-        }
-
-    }
-
-    function instanceOf(obj: any): obj is DriverPolicyDecision {
-        return obj[uniffiTypeNameSymbol] === "DriverPolicyDecision";
-    }
-
-    return Object.freeze({
-        instanceOf,
-  Allow: Allow_,
-  Deny: Deny_,
-  RequireConfirmation: RequireConfirmation_
-    });
-
-})();
-export type DriverPolicyDecision = InstanceType<
-    typeof DriverPolicyDecision['Allow' | 'Deny' | 'RequireConfirmation']
->;
-
-// FfiConverter for enum DriverPolicyDecision
-const FfiConverterTypeDriverPolicyDecision = (() => {
-    const ordinalConverter = FfiConverterInt32;
-    type TypeName = DriverPolicyDecision;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            switch (ordinalConverter.read(from)) {
-                case 1: return new DriverPolicyDecision.Allow();
-                case 2: return new DriverPolicyDecision.Deny({reason: FfiConverterString.read(from) });
-                case 3: return new DriverPolicyDecision.RequireConfirmation({reason: FfiConverterString.read(from) });
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            switch (value.tag) {
-                case DriverPolicyDecision_Tags.Allow: {
-                    ordinalConverter.write(1, into);
-                    return;
-                }
-                case DriverPolicyDecision_Tags.Deny: {
-                    ordinalConverter.write(2, into);
-                    const inner = value.inner;
-                    FfiConverterString.write(inner.reason, into);
-                    return;
-                }
-                case DriverPolicyDecision_Tags.RequireConfirmation: {
-                    ordinalConverter.write(3, into);
-                    const inner = value.inner;
-                    FfiConverterString.write(inner.reason, into);
-                    return;
-                }
-                default:
-                    // Throwing from here means that DriverPolicyDecision_Tags hasn't matched an ordinal.
-                    throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        allocationSize(value: TypeName): number {
-            switch (value.tag) {
-                case DriverPolicyDecision_Tags.Allow: {
-                    return ordinalConverter.allocationSize(1);
-                }
-                case DriverPolicyDecision_Tags.Deny: {
-                    const inner = value.inner;
-                    let size = ordinalConverter.allocationSize(2);
-                    size += FfiConverterString.allocationSize(inner.reason);
-                    return size;
-                }
-                case DriverPolicyDecision_Tags.RequireConfirmation: {
-                    const inner = value.inner;
-                    let size = ordinalConverter.allocationSize(3);
-                    size += FfiConverterString.allocationSize(inner.reason);
-                    return size;
-                }
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-    }
-    return new FFIConverter();
-})();
-
-
-// Error type: DriverPolicyHookError
-export enum DriverPolicyHookError_Tags {
-    Failed = "Failed"
-}
-export const DriverPolicyHookError = (() => {
-
-    type Failed__interface = {
-        tag: DriverPolicyHookError_Tags.Failed;
-        inner:
-Readonly<{reason: string}>
-    };
-    class Failed_ extends UniffiError implements Failed__interface {
-        /**
-         * @private
-         * This field is private and should not be used, use `tag` instead.
-         */
-        readonly [uniffiTypeNameSymbol] = "DriverPolicyHookError";
-        readonly tag = DriverPolicyHookError_Tags.Failed;
-        readonly inner:
-Readonly<{reason: string}>;
-        constructor(
-inner: {reason: string }) {
-            super("DriverPolicyHookError", "Failed");
-
-            this.inner = Object.freeze(inner);
-        }
-        static new(
-inner: {reason: string }): Failed_ {
-            return new Failed_(inner);
-        }
-
-        static instanceOf(obj: any): obj is Failed_ {
-            return obj.tag === DriverPolicyHookError_Tags.Failed;
-        }
-        static hasInner(obj: any): obj is Failed_ {
-            return Failed_.instanceOf(obj);
-        }
-
-        static getInner(obj: Failed_):
-Readonly<{reason: string}> {
-            return obj.inner;
-        }
-
-    }
-
-    function instanceOf(obj: any): obj is DriverPolicyHookError {
-        return obj[uniffiTypeNameSymbol] === "DriverPolicyHookError";
-    }
-
-    return Object.freeze({
-        instanceOf,
-  Failed: Failed_
-    });
-
-})();
-export type DriverPolicyHookError = InstanceType<
-    typeof DriverPolicyHookError['Failed']
->;
-
-// FfiConverter for enum DriverPolicyHookError
-const FfiConverterTypeDriverPolicyHookError = (() => {
-    const ordinalConverter = FfiConverterInt32;
-    type TypeName = DriverPolicyHookError;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            switch (ordinalConverter.read(from)) {
-                case 1: return new DriverPolicyHookError.Failed({reason: FfiConverterString.read(from) });
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            switch (value.tag) {
-                case DriverPolicyHookError_Tags.Failed: {
-                    ordinalConverter.write(1, into);
-                    const inner = value.inner;
-                    FfiConverterString.write(inner.reason, into);
-                    return;
-                }
-                default:
-                    // Throwing from here means that DriverPolicyHookError_Tags hasn't matched an ordinal.
-                    throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        allocationSize(value: TypeName): number {
-            switch (value.tag) {
-                case DriverPolicyHookError_Tags.Failed: {
-                    const inner = value.inner;
-                    let size = ordinalConverter.allocationSize(1);
-                    size += FfiConverterString.allocationSize(inner.reason);
-                    return size;
-                }
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
         }
     }
     return new FFIConverter();
@@ -6853,297 +7173,6 @@ const uniffiCallbackInterfaceDriverActivityObserver: { vtable: any; register: ()
 };
 
 /**
- * A trusted application's rules for its driver. An error refuses the action.
- */
-export interface DriverPolicyHook {
-
-    decide(action: DriverPolicyAction, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<DriverPolicyDecision>;
-/**
- * Ask a person about a held action. Return false when nobody can answer.
- */
-    confirm(action: DriverPolicyAction, reason: string, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<boolean>;
-}
-
-
-/**
- * A trusted application's rules for its driver. An error refuses the action.
- */
-export class DriverPolicyHookImpl extends UniffiAbstractObject implements DriverPolicyHook {
-
-    readonly [uniffiTypeNameSymbol] = "DriverPolicyHookImpl";
-    readonly [destructorGuardSymbol]: UniffiGcObject;
-    readonly [pointerLiteralSymbol]: UniffiHandle;
-    // No primary constructor declared for this class.
-private constructor(pointer: UniffiHandle) {
-    super();
-    this[pointerLiteralSymbol] = pointer;
-    this[destructorGuardSymbol] = uniffiTypeDriverPolicyHookImplObjectFactory.bless(pointer);
-}
-
-
-
-
-    async decide(action: DriverPolicyAction, asyncOpts_?: { signal: AbortSignal }): Promise<DriverPolicyDecision> /*throws*/ {
-    const __stack = uniffiIsDebug ? new Error().stack : undefined;
-    try {
-        return await uniffiRustCallAsync(
-            /*rustCaller:*/ uniffiCaller,
-            /*rustFutureFunc:*/ () => {
-                return nativeModule().uniffi_cua_driver_sdk_fn_method_driverpolicyhook_decide(
-                    uniffiTypeDriverPolicyHookImplObjectFactory.clonePointer(this),FfiConverterTypeDriverPolicyAction.lower(action, nativeModule().rustbuffer_alloc)
-                );
-            },
-            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_rust_buffer,
-            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            // Async returns always go through the JS-side converter: the
-            // FFI symbol returns the future handle (u64), and the user-level
-            // RustBuffer comes back via the shared `rust_future_complete_*`
-            // export. The bytes the runtime hands back must be deserialized
-            // here using the per-callable return-type converter.
-            /*liftFunc:*/ FfiConverterTypeDriverPolicyDecision.lift.bind(FfiConverterTypeDriverPolicyDecision),
-            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
-            /*asyncOpts:*/ asyncOpts_,
-            /*errorHandler:*/ FfiConverterTypeDriverPolicyHookError.lift.bind(FfiConverterTypeDriverPolicyHookError)
-        );
-    } catch (__error: any) {
-        if (uniffiIsDebug && __error instanceof Error) {
-            __error.stack = __stack;
-        }
-        throw __error;
-    }
-    }
-
-/**
- * Ask a person about a held action. Return false when nobody can answer.
- */
-    async confirm(action: DriverPolicyAction, reason: string, asyncOpts_?: { signal: AbortSignal }): Promise<boolean> /*throws*/ {
-    const __stack = uniffiIsDebug ? new Error().stack : undefined;
-    try {
-        return await uniffiRustCallAsync(
-            /*rustCaller:*/ uniffiCaller,
-            /*rustFutureFunc:*/ () => {
-                return nativeModule().uniffi_cua_driver_sdk_fn_method_driverpolicyhook_confirm(
-                    uniffiTypeDriverPolicyHookImplObjectFactory.clonePointer(this),FfiConverterTypeDriverPolicyAction.lower(action, nativeModule().rustbuffer_alloc),FfiConverterString.lower(reason, nativeModule().rustbuffer_alloc)
-                );
-            },
-            /*pollFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_poll_i8,
-            /*cancelFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_cancel_i8,
-            /*completeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_complete_i8,
-            /*freeFunc:*/ nativeModule().ffi_cua_driver_sdk_rust_future_free_i8,
-            // Async returns always go through the JS-side converter: the
-            // FFI symbol returns the future handle (u64), and the user-level
-            // RustBuffer comes back via the shared `rust_future_complete_*`
-            // export. The bytes the runtime hands back must be deserialized
-            // here using the per-callable return-type converter.
-            /*liftFunc:*/ FfiConverterBool.lift.bind(FfiConverterBool),
-            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
-            /*asyncOpts:*/ asyncOpts_,
-            /*errorHandler:*/ FfiConverterTypeDriverPolicyHookError.lift.bind(FfiConverterTypeDriverPolicyHookError)
-        );
-    } catch (__error: any) {
-        if (uniffiIsDebug && __error instanceof Error) {
-            __error.stack = __stack;
-        }
-        throw __error;
-    }
-    }
-
-
-    uniffiDestroy(): void {
-        const ptr = (this as any)[destructorGuardSymbol];
-        if (ptr !== undefined) {
-            const pointer = uniffiTypeDriverPolicyHookImplObjectFactory.pointer(this);
-            uniffiTypeDriverPolicyHookImplObjectFactory.freePointer(pointer);
-            uniffiTypeDriverPolicyHookImplObjectFactory.unbless(ptr);
-            delete (this as any)[destructorGuardSymbol];
-        }
-    }
-
-    static instanceOf(obj_: any): obj_ is DriverPolicyHookImpl {
-        return uniffiTypeDriverPolicyHookImplObjectFactory.isConcreteType(obj_);
-    }
-
-
-}
-
-const uniffiTypeDriverPolicyHookImplObjectFactory: UniffiObjectFactory<DriverPolicyHook> = (() => {
-
-    /// <reference lib="es2021" />
-    const registry = typeof FinalizationRegistry !== 'undefined' ? new FinalizationRegistry<UniffiHandle>((heldValue: UniffiHandle) => {
-        uniffiTypeDriverPolicyHookImplObjectFactory.freePointer(heldValue);
-    }) : null;
-
-    return {
-    create(pointer: UniffiHandle): DriverPolicyHook {
-        const instance = Object.create(DriverPolicyHookImpl.prototype);
-        instance[pointerLiteralSymbol] = pointer;
-        instance[destructorGuardSymbol] = this.bless(pointer);
-        instance[uniffiTypeNameSymbol] = "DriverPolicyHookImpl";
-        return instance;
-    },
-
-
-    bless(p: UniffiHandle): UniffiGcObject {
-        const ptr = {
-            p, // make sure this object doesn't get optimized away.
-            markDestroyed: () => undefined,
-        };
-        if (registry) {
-            registry.register(ptr, p, ptr);
-        }
-        return ptr;
-    },
-
-    unbless(ptr_: UniffiGcObject) {
-        if (registry) {
-            registry.unregister(ptr_);
-        }
-    },
-
-    pointer(obj_: DriverPolicyHook): UniffiHandle {
-        if ((obj_ as any)[destructorGuardSymbol] === undefined) {
-            throw new UniffiInternalError.UnexpectedNullPointer();
-        }
-        return (obj_ as any)[pointerLiteralSymbol];
-    },
-
-    clonePointer(obj_: DriverPolicyHook): UniffiHandle {
-        const pointer = this.pointer(obj_);
-        return uniffiCaller.rustCall(
-            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_clone_driverpolicyhook(pointer, callStatus),
-            /*liftString:*/ FfiConverterString.lift
-        );
-    },
-
-    freePointer(pointer: UniffiHandle): void {
-        uniffiCaller.rustCall(
-            /*caller:*/ (callStatus) => nativeModule().uniffi_cua_driver_sdk_fn_free_driverpolicyhook(pointer, callStatus),
-            /*liftString:*/ FfiConverterString.lift
-        );
-    },
-
-    isConcreteType(obj_: any): obj_ is DriverPolicyHook {
-        return obj_[destructorGuardSymbol] && obj_[uniffiTypeNameSymbol] === "DriverPolicyHookImpl";
-    },
-}})();
-const FfiConverterTypeDriverPolicyHook = new FfiConverterObjectWithCallbacks(uniffiTypeDriverPolicyHookImplObjectFactory);
-
-// Add a vtable for the callbacks that go in DriverPolicyHook.
-
-// Put the implementation in a struct so we don't pollute the top-level namespace
-const uniffiCallbackInterfaceDriverPolicyHook: { vtable: any; register: () => void; } = {
-    // Create the VTable using a series of closures.
-    // ts automatically converts these into C callback functions.
-    vtable: {
-        decide: (
-            uniffiHandle: bigint,
-            action: Uint8Array,
-            uniffiFutureCallback: UniffiForeignFutureCompleterustBuffer,
-            uniffiCallbackData: bigint) => {
-            const uniffiMakeCall =
-            async (signal: AbortSignal)
-            : Promise<DriverPolicyDecision> => {
-                const jsCallback = FfiConverterTypeDriverPolicyHook.lift(uniffiHandle);
-                return await jsCallback.decide(
-                    FfiConverterTypeDriverPolicyAction.lift(action), { signal }
-                )
-            };
-            const uniffiHandleSuccess = (returnValue: DriverPolicyDecision) => {
-                uniffiFutureCallback.call(
-                    uniffiFutureCallback,
-                    uniffiCallbackData,
-                    /* UniffiForeignFutureResultRustBuffer */{
-                        return_value: FfiConverterTypeDriverPolicyDecision.lower(returnValue, nativeModule().rustbuffer_alloc),
-                        call_status: uniffiCaller.createCallStatus()
-                    }
-                );
-            };
-            const uniffiHandleError = (code: number, errorBuf: UniffiByteArray) => {
-                uniffiFutureCallback.call(
-                    uniffiFutureCallback,
-                    uniffiCallbackData,
-                    /* UniffiForeignFutureResultRustBuffer */{
-                        return_value: /*empty*/ new Uint8Array(0),
-                        // TODO create callstatus with error.
-                        call_status: uniffiCaller.createErrorStatus(code, errorBuf),
-                    }
-                );
-            };
-            const uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
-                /*makeCall:*/ uniffiMakeCall,
-                /*handleSuccess:*/ uniffiHandleSuccess,
-                /*handleError:*/ uniffiHandleError,
-                /*isErrorType:*/ DriverPolicyHookError.instanceOf,
-                /*lowerError:*/ FfiConverterTypeDriverPolicyHookError.lower.bind(FfiConverterTypeDriverPolicyHookError),
-                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
-                /*alloc:*/ nativeModule().rustbuffer_alloc,
-            );
-            return uniffiForeignFuture;
-        },
-        confirm: (
-            uniffiHandle: bigint,
-            action: Uint8Array,
-            reason: Uint8Array,
-            uniffiFutureCallback: UniffiForeignFutureCompletei8,
-            uniffiCallbackData: bigint) => {
-            const uniffiMakeCall =
-            async (signal: AbortSignal)
-            : Promise<boolean> => {
-                const jsCallback = FfiConverterTypeDriverPolicyHook.lift(uniffiHandle);
-                return await jsCallback.confirm(
-                    FfiConverterTypeDriverPolicyAction.lift(action),
-                    FfiConverterString.lift(reason), { signal }
-                )
-            };
-            const uniffiHandleSuccess = (returnValue: boolean) => {
-                uniffiFutureCallback.call(
-                    uniffiFutureCallback,
-                    uniffiCallbackData,
-                    /* UniffiForeignFutureResultI8 */{
-                        return_value: FfiConverterBool.lower(returnValue, nativeModule().rustbuffer_alloc),
-                        call_status: uniffiCaller.createCallStatus()
-                    }
-                );
-            };
-            const uniffiHandleError = (code: number, errorBuf: UniffiByteArray) => {
-                uniffiFutureCallback.call(
-                    uniffiFutureCallback,
-                    uniffiCallbackData,
-                    /* UniffiForeignFutureResultI8 */{
-                        return_value: 0,
-                        // TODO create callstatus with error.
-                        call_status: uniffiCaller.createErrorStatus(code, errorBuf),
-                    }
-                );
-            };
-            const uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
-                /*makeCall:*/ uniffiMakeCall,
-                /*handleSuccess:*/ uniffiHandleSuccess,
-                /*handleError:*/ uniffiHandleError,
-                /*isErrorType:*/ DriverPolicyHookError.instanceOf,
-                /*lowerError:*/ FfiConverterTypeDriverPolicyHookError.lower.bind(FfiConverterTypeDriverPolicyHookError),
-                /*lowerString:*/ FfiConverterString.lower.bind(FfiConverterString),
-                /*alloc:*/ nativeModule().rustbuffer_alloc,
-            );
-            return uniffiForeignFuture;
-        },
-        uniffi_free: (uniffiHandle: UniffiHandle): void => {
-            // this will throw a stale handle error if the handle isn't found.
-            FfiConverterTypeDriverPolicyHook.drop(uniffiHandle);
-        },
-        uniffi_clone: (uniffiHandle: UniffiHandle): UniffiHandle => {
-            return FfiConverterTypeDriverPolicyHook.clone(uniffiHandle);
-        }
-    },
-    register: () => {nativeModule().uniffi_cua_driver_sdk_fn_init_callback_vtable_driverpolicyhook(
-            uniffiCallbackInterfaceDriverPolicyHook.vtable
-        );
-    },
-};
-
-/**
  * A host-bound named service, never a guest-selected URL or authority.
  * The transport must enforce `timeout_ms` and bound buffered response bytes to
  * 16 MiB. Rust bounds caller waits independently but deliberately never aborts
@@ -7854,6 +7883,9 @@ const FfiConverterSequenceUInt32 = new FfiConverterArray(FfiConverterUInt32);
 // FfiConverter for Array<bigint>
 const FfiConverterSequenceUInt64 = new FfiConverterArray(FfiConverterUInt64);
 
+// FfiConverter for boolean | undefined
+const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
+
 // FfiConverter for ExcludedAppsPolicy | undefined
 const FfiConverterOptionalTypeExcludedAppsPolicy = new FfiConverterOptional(FfiConverterTypeExcludedAppsPolicy);
 
@@ -7877,6 +7909,9 @@ const FfiConverterSequenceTypeEmbeddedEnvironmentVariable = new FfiConverterArra
 
 // FfiConverter for number | undefined
 const FfiConverterOptionalInt32 = new FfiConverterOptional(FfiConverterInt32);
+
+// FfiConverter for DriverPolicyHook | undefined
+const FfiConverterOptionalTypeDriverPolicyHook = new FfiConverterOptional(FfiConverterTypeDriverPolicyHook);
 
 // FfiConverter for Array<ImageContent>
 const FfiConverterSequenceTypeImageContent = new FfiConverterArray(FfiConverterTypeImageContent);
@@ -8252,9 +8287,9 @@ function uniffiEnsureInitialized() {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_cua_driver_sdk_checksum_method_mcpdriverchannel_public_session");
     }
 
+    uniffiCallbackInterfaceDriverPolicyHook.register();
     uniffiCallbackInterfaceForeignDriverEnvelopeChannel.register();
     uniffiCallbackInterfaceDriverActivityObserver.register();
-    uniffiCallbackInterfaceDriverPolicyHook.register();
     uniffiCallbackInterfaceDriverServiceTransport.register();
     }
 

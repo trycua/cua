@@ -4544,6 +4544,13 @@
     },
     {
      "default_value": false,
+     "help": "Refuse every action until the app that embeds this daemon has attached its policy hook. The same as require_hook in a policy file",
+     "hidden": false,
+     "name": "require-hook",
+     "short_name": null
+    },
+    {
+     "default_value": false,
      "help": "Run embedded in a host app: inherit its permission grants, and never prompt or relaunch. MCP then needs --direct, or the host's service through --socket. Also CUA_DRIVER_EMBEDDED=1",
      "hidden": false,
      "name": "embedded",

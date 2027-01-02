@@ -18,6 +18,8 @@ pub struct Menu {
     pub path: Vec<String>,
     pub delivery: DeliveryMode,
     pub prompt: PromptInput,
+    /// See [`Call::automation_prompts`].
+    pub automation_prompts: bool,
 }
 
 pub struct ActivateWindow {

@@ -6,10 +6,12 @@
 //! Language bindings deliberately expose this object rather than reimplementing
 //! process, endpoint, readiness, authorization, and cleanup logic per runtime.
 
+use crate::policy_hook::{self, DriverPolicyHook};
 use cua_driver_contract::{
     CAPABILITY_VERSION, CONTRACT_VERSION, MCP_PROTOCOL_VERSION, TOOLS_LIST_SCHEMA_VERSION,
 };
 use cua_driver_core::daemon::{request_daemon_metadata, DaemonMetadata};
+use cua_driver_core::ipc::policy_host;
 use cua_driver_core::pacing::BATCH_PACING_ENV;
 use cua_driver_core::pacing::KEY_GAP_ENV;
 use cua_driver_core::pacing::{
@@ -46,7 +48,7 @@ pub struct EmbeddedEnvironmentVariable {
     pub value: String,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct EmbeddedDriverHostOptions {
     pub binary_path: String,
     pub host_bundle_id: String,
@@ -59,6 +61,26 @@ pub struct EmbeddedDriverHostOptions {
     pub no_overlay: bool,
     #[uniffi(default = false)]
     pub capture_stderr: bool,
+    /// Refuse every action until a policy hook is attached, from the first
+    /// moment the daemon listens. For a host that attaches one itself.
+    #[uniffi(default = false)]
+    pub require_hook: bool,
+    /// This application's rules, asked about every action. `start` attaches
+    /// it before it returns, and nothing runs without it (`require_hook`).
+    #[uniffi(default = None)]
+    pub policy_hook: Option<Arc<dyn DriverPolicyHook>>,
+}
+
+impl std::fmt::Debug for EmbeddedDriverHostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedDriverHostOptions")
+            .field("binary_path", &self.binary_path)
+            .field("host_bundle_id", &self.host_bundle_id)
+            .field("socket_path", &self.socket_path)
+            .field("require_hook", &self.require_hook)
+            .field("policy_hook", &self.policy_hook.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -122,7 +144,7 @@ pub enum EmbeddedDriverError {
     Lifecycle { reason: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ValidatedOptions {
     binary_path: String,
     host_bundle_id: String,
@@ -133,6 +155,8 @@ struct ValidatedOptions {
     inherit_stderr: bool,
     no_overlay: bool,
     capture_stderr: bool,
+    require_hook: bool,
+    policy_hook: Option<Arc<dyn DriverPolicyHook>>,
 }
 
 #[cfg(unix)]
@@ -151,6 +175,8 @@ struct DaemonProcess {
     liveness: Option<ChildStdin>,
     stderr_pump: Option<StderrPump>,
     shutdown_timeout: Duration,
+    /// Answers the daemon's questions. Ends with this process record.
+    policy: tokio::task::JoinSet<()>,
 }
 
 struct RunningProcess {
@@ -410,6 +436,8 @@ impl EmbeddedCuaDriverHost {
             inherit_stderr: true,
             no_overlay: false,
             capture_stderr: false,
+            require_hook: false,
+            policy_hook: None,
         })
     }
 
@@ -674,7 +702,7 @@ impl EmbeddedCuaDriverHost {
             command.env(variable.name, variable.value);
         }
         command.env(
-            "CUA_DRIVER_EMBEDDED_HOST_PID",
+            cua_driver_core::host_process::EMBEDDED_HOST_PID_ENV,
             std::process::id().to_string(),
         );
 
@@ -716,6 +744,7 @@ impl EmbeddedCuaDriverHost {
             liveness: Some(liveness),
             stderr_pump,
             shutdown_timeout: self.options.shutdown_timeout,
+            policy: tokio::task::JoinSet::new(),
         };
 
         let deadline = tokio::time::Instant::now() + self.options.startup_timeout;
@@ -784,6 +813,25 @@ impl EmbeddedCuaDriverHost {
             process.terminate().await;
             cleanup_owned_endpoint(&socket_path, &endpoint_identity);
             return Err(error);
+        }
+        if let Some(hook) = self.options.policy_hook.clone() {
+            match policy_host::attach(&socket_path, policy_hook::adapt(hook)).await {
+                Ok(answering) => {
+                    process.policy.spawn(async move {
+                        // The daemon refuses everything from here on.
+                        if let Err(error) = answering.await {
+                            tracing::warn!("the policy hook channel closed: {error}");
+                        }
+                    });
+                }
+                Err(error) => {
+                    process.terminate().await;
+                    cleanup_owned_endpoint(&socket_path, &endpoint_identity);
+                    return Err(EmbeddedDriverError::Lifecycle {
+                        reason: format!("attach the policy hook: {error}"),
+                    });
+                }
+            }
         }
         let connection = EmbeddedDriverConnection {
             socket_path: socket_path.clone(),
@@ -876,6 +924,9 @@ impl EmbeddedCuaDriverHost {
         ];
         if self.options.no_overlay {
             args.push("--no-overlay".into());
+        }
+        if self.options.require_hook {
+            args.push("--require-hook".into());
         }
         args
     }
@@ -990,6 +1041,8 @@ fn validate_options(
         inherit_stderr: options.inherit_stderr,
         no_overlay: options.no_overlay,
         capture_stderr: options.capture_stderr,
+        require_hook: options.require_hook || options.policy_hook.is_some(),
+        policy_hook: options.policy_hook,
     })
 }
 
@@ -1427,6 +1480,8 @@ mod tests {
             inherit_stderr: false,
             no_overlay: false,
             capture_stderr: false,
+            require_hook: false,
+            policy_hook: None,
         }
     }
 
@@ -1443,6 +1498,40 @@ mod tests {
         assert!(configured_host
             .serve_args("/tmp/cua-no-overlay.sock")
             .contains(&"--no-overlay".into()));
+    }
+
+    /// The daemon must know before it listens that a hook will come.
+    #[test]
+    fn a_host_with_a_hook_never_starts_a_daemon_that_runs_without_it() {
+        struct Rules;
+        #[async_trait::async_trait]
+        impl DriverPolicyHook for Rules {
+            async fn decide(
+                &self,
+                _: crate::DriverPolicyAction,
+            ) -> Result<crate::DriverPolicyDecision, crate::DriverPolicyHookError> {
+                Ok(crate::DriverPolicyDecision::Allow)
+            }
+            async fn confirm(
+                &self,
+                _: crate::DriverPolicyAction,
+                _: String,
+            ) -> Result<bool, crate::DriverPolicyHookError> {
+                Ok(false)
+            }
+        }
+        for (require_hook, hooked, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut configured = options();
+            configured.require_hook = require_hook;
+            configured.policy_hook = hooked.then(|| Arc::new(Rules) as _);
+            let host = EmbeddedCuaDriverHost::with_options(configured).unwrap();
+            let args = host.serve_args("/tmp/cua-hook.sock");
+            assert_eq!(args.contains(&"--require-hook".into()), expected);
+        }
     }
 
     #[test]
@@ -1741,6 +1830,7 @@ mod tests {
                 },
             },
             process: DaemonProcess {
+                policy: Default::default(),
                 child,
                 liveness,
                 stderr_pump: None,
@@ -1816,6 +1906,7 @@ mod tests {
                 },
             },
             process: DaemonProcess {
+                policy: Default::default(),
                 child,
                 liveness: None,
                 stderr_pump: None,

@@ -24,6 +24,7 @@ pub(crate) fn needs_window() -> Refusal {
 /// A script another app did not run, or may have run.
 pub(crate) fn script_refused(code: &'static str, detail: String) -> Refusal {
     match code {
+        "automation_consent_required" => Refusal::new(RefusalCode::PermissionDenied, detail),
         "automation_timeout" | "save_unconfirmed" | "rename_unconfirmed" => {
             Refusal::uncertain(detail)
         }

@@ -263,7 +263,7 @@ pair refuses to connect.
    session, and you still accept the browser's prompt. To forbid it, set
    `existing_browser_profiles: false`.
 6. **`--no-automation-prompts` and `--cursor-reduced-motion` are gone.** On a Mac that
-   nobody watches, allow or deny the Automation prompts once in System Settings.
+   nobody watches, set `automation_prompts: false` in the policy file instead.
 7. **Visual regions are gone**, with `cua-driver perception`. An agent that can see uses
    points in the screenshot. 0.92 is the last version that runs the extension.
 8. **Applications that embed the driver** replace `DriverAuthorizationHost` with a

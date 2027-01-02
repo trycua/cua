@@ -89,7 +89,10 @@ Requirements on the host side:
 - **Spawn `cua-driver serve --embedded` directly** as a child process
   (`Process`/`NSTask`, `posix_spawn`, `exec` from your own code). Do
   **not** launch the daemon via `open(1)` or `NSWorkspace`: that hands it
-  to LaunchServices and breaks inheritance.
+  to LaunchServices and breaks inheritance. The daemon remembers which process
+  started it and refuses to start as an orphan or as a child of process 1. In
+  a container, run your app under an init such as `docker run --init`. On
+  Windows, set `CUA_DRIVER_EMBEDDED_HOST_PID` to your process ID.
 - Give the daemon a private socket and wait until it is accepting connections.
 - Spawn `cua-driver mcp --embedded --socket <path>` and speak MCP over that
   proxy's stdin/stdout (line-delimited JSON-RPC). It serves `apps`, `computer`
@@ -119,6 +122,9 @@ never checks for updates.
 
 **2. Fixed limits.** An SDK host passes a `DriverPolicy`: no desktop input, no
 foreground input, no attaching to the user's own browser, or excluded apps.
+On macOS, scripting another app is refused with `automation_consent_required`
+where the system would ask the user for Automation access first, because your app
+owns its prompts. Set `automation_prompts` to true to let macOS ask.
 
 **3. A policy hook.** It sees every action and every step of a batch before the
 operating system does, after Cua Driver has resolved the target. The hook
@@ -153,7 +159,17 @@ driver = CuaDriver.create_configured_with_policy_hook(
 An error in the hook, or no answer in time, refuses the action. Actions can hold
 typed text: don't log them, and don't pass them to a model.
 
-**A daemon host** gets the same hook over its private socket. A Rust host
+The hook is asked about actions and reads. Opening, listing and ending a session
+touches no app, so it isn't asked, and `require_hook` doesn't refuse it. Turn those
+calls off with `disabled_tools` if your app needs to.
+
+**A daemon host** passes the hook in its options: `policy_hook` on
+`EmbeddedDriverHostOptions`. `start` attaches it before it returns, and the daemon
+refuses every action without it from the moment it listens. To attach one yourself,
+set `require_hook` there, or start `serve` with `--require-hook`. Until a hook is
+attached, an embedded daemon without either runs every action.
+
+Over the private socket, a Rust host
 implements `cua_driver_core::HostPolicyHook` and calls
 `cua_driver_core::ipc::policy_host::attach(path, hook)`. In another language,
 connect to the socket, send `{"method":"policy_host"}`, and answer one JSON line

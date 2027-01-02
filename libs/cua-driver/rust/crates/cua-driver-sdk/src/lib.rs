@@ -474,6 +474,13 @@ pub struct DriverPolicy {
     /// disposable machine.
     #[uniffi(default = false)]
     pub security_prompts: bool,
+    /// Scripting another app on macOS when the system would first ask the user
+    /// for Automation consent. Off unless set, because this application owns
+    /// its permission prompts: such a call is refused as
+    /// `automation_consent_required`.
+    #[uniffi(default = None)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_prompts: Option<bool>,
     #[uniffi(default = [])]
     pub disabled_tools: Vec<String>,
     #[uniffi(default = None)]
@@ -488,6 +495,7 @@ impl Default for DriverPolicy {
             foreground: true,
             existing_browser_profiles: true,
             security_prompts: false,
+            automation_prompts: None,
             disabled_tools: Vec::new(),
             excluded_apps: None,
         }

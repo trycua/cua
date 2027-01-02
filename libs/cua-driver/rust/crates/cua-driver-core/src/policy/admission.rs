@@ -39,7 +39,11 @@ impl Exclusions {
         Ok(())
     }
 
-    pub(crate) async fn admit<B: Os>(&self, os: &B, command: &Command<B>) -> Result<(), Refusal> {
+    pub(crate) async fn admit<B: Os>(
+        self: &Arc<Self>,
+        os: &B,
+        command: &Command<B>,
+    ) -> Result<(), Refusal> {
         self.verify()?;
         let filter = &self.filter;
         let args = command.arguments();
@@ -62,11 +66,15 @@ impl Exclusions {
         }
         if crate::lanes::is_physical_desktop_action(name) {
             if command.desktop_input() {
-                match command.points(os)? {
-                    // Keys go to whatever has focus; a press at a point
-                    // focuses what is there first.
-                    points if points.is_empty() => self.admit_focus(os)?,
-                    points => self.admit_points(os, &points)?,
+                // Keys go to whatever has focus. Anything else needs a point,
+                // also when a host's own handler serves it.
+                let keys = matches!(name, "type_text" | "press_key");
+                let points = command.points(os)?;
+                if keys {
+                    self.admit_focus(os).await?;
+                }
+                if !keys || !points.is_empty() {
+                    self.admit_points(os, points).await?;
                 }
             } else if pid.is_none() && window.is_none() && command.target.drag_windows.is_empty() {
                 return Err(excluded_target());

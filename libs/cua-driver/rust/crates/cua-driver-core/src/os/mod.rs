@@ -241,6 +241,18 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         }
         self.capture_display(display_id, cap)
     }
+    /// Every surface on screen that desktop input can reach, on every layer,
+    /// from the same strict inventory as [`Self::capture_display_filtered`].
+    /// Unlike [`Self::windows`] it never leaves out a surface it cannot
+    /// describe: an incomplete inventory is an error, and no input is sent.
+    fn visible_surfaces(
+        &self,
+        _filter: &crate::CaptureFilter,
+    ) -> Result<Vec<crate::capture_filter::InputSurface>, Refusal> {
+        Err(crate::CaptureFilter::unavailable(
+            "This desktop has no complete inventory of visible surfaces",
+        ))
+    }
     fn display(&self) -> Result<Display, Refusal>;
     /// `None` when nothing in the session says where the pointer is.
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;

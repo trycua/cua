@@ -34,10 +34,9 @@ use std::time::{Duration, Instant};
 pub(crate) enum UpdateOwner {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Pacman,
-    /// The app that carries this driver in its `Contents/Helpers`, by name
-    /// (`Cua Spaces`). The driver updates with the app; the standalone
-    /// installer would add a second driver beside it.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// The app that embeds this driver or carries it in its
+    /// `Contents/Helpers`, by name (`Cua Spaces`). The driver updates with the
+    /// app; the standalone installer would add a second driver beside it.
     HostApp(String),
     /// The `cua-driver` Python package, which carries its own executable. The
     /// standalone installer writes somewhere else, so it would report success
@@ -74,6 +73,18 @@ impl UpdateOwner {
 /// Only positive ownership disables the upstream updater. Missing pacman,
 /// failed queries, and unresolved paths retain unmanaged behavior.
 pub(crate) fn update_owner() -> Option<UpdateOwner> {
+    let host = std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok();
+    embedding_app(cua_driver_core::host_owned_runtime(), host).or_else(installed_by)
+}
+
+/// A host app owns the driver it embeds, wherever the executable is.
+fn embedding_app(embedded: bool, bundle_id: Option<String>) -> Option<UpdateOwner> {
+    let named = bundle_id.filter(|id| !id.trim().is_empty());
+    embedded
+        .then(|| UpdateOwner::HostApp(named.unwrap_or_else(|| "the app that embeds it".to_owned())))
+}
+
+fn installed_by() -> Option<UpdateOwner> {
     if in_python_package(&std::env::current_exe().ok()?) {
         return Some(UpdateOwner::PythonPackage);
     }

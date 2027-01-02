@@ -68,8 +68,8 @@ pub(crate) async fn execute<B: Os>(
         }
         N::Hover(i) => bind_point(os, i).await?,
         N::Scroll(i) => bind_point(os, i).await?,
-        N::Key(i) => bind_keyboard(os, i).await?,
-        N::Text(i) => bind_keyboard(os, i).await?,
+        N::Key(i) => bind_point(os, i).await?,
+        N::Text(i) => bind_point(os, i).await?,
         _ => {}
     }
     macro_rules! act {
@@ -188,19 +188,6 @@ async fn bind_point<B: Os, T>(os: &B, input: &mut Input<B, T>) -> Result<(), Ref
     if input.call.capture_id.is_some() {
         let admitted = input.admit_pixels(os, false, &[]).await?;
         native_point(input, admitted.point());
-    }
-    Ok(())
-}
-
-async fn bind_keyboard<B: Os, T>(os: &B, input: &mut Input<B, T>) -> Result<(), Refusal> {
-    bind_point(os, input).await?;
-    // Desktop keyboard APIs act on the focused control. A point mapped
-    // from a capture must focus that control before any keys are sent.
-    if input.desktop && input.call.pixels == crate::command::Pixels::Native {
-        if let Some(click) = input.focus_click(None) {
-            click.send(os, true).await?;
-            input.point = None;
-        }
     }
     Ok(())
 }

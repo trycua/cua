@@ -27,15 +27,17 @@ and error parameters as `cua_driver_screen_lock_v1`. Use
 even when the callback status is OK. Both calls must use the same session.
 For a named session, invoke `browser_window_tabs` and `select_browser_tab`
 with `cua_driver_session_invoke_v1`. All earlier v1 symbols and handle
-layouts remain compatible.
+layouts remain in place.
 
-ABI 1.4 replaces permission modes with a host policy. `cua_driver_create_v1`
+ABI 2.0 replaces permission modes with a host policy. `cua_driver_create_v1`
 takes `policy`, an object with the optional keys `desktop`, `foreground`,
-`existing_browser_profiles`, `security_prompts`, `require_hook`,
+`existing_browser_profiles`, `security_prompts`, `automation_prompts`, `require_hook`,
 `disabled_tools` and `excluded_apps`. The `authorization` option is gone, and so
 are `mode` and `capability_manifest_path` for a trusted session. Passing one
 returns `INVALID_ARGUMENT`, so an application that relied on a limit never runs
-without it. Symbols and layouts are unchanged.
+without it. Symbols and layouts are unchanged, but a payload that was valid in
+ABI 1 no longer is, so `cua_driver_abi_is_compatible_v1` returns false for every
+1.x version. Remove those options and compile against the new header.
 
 Applications should normally use the safe Rust, Python, or TypeScript SDK.
 The C ABI exists for native embedding and to keep those SDKs independent of the

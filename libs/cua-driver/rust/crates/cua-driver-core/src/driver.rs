@@ -18,6 +18,7 @@ use crate::{
 };
 use crate::{
     engine::NativeCommand,
+    host_process,
     os::{Button, Click, Hold, Input, Os, Sent},
 };
 use serde_json::{json, Value};
@@ -193,6 +194,12 @@ pub struct Session<O: Os> {
     pub(crate) policy: HostPolicy,
     pub(crate) exclusions: Option<Arc<policy::Exclusions>>,
     pub(crate) snapshots: SnapshotRing<O::Snapshot>,
+}
+/// What [`Session::authorize`] learned.
+struct Authorized {
+    /// The process a `kill_app` may end.
+    process: Option<ProcessFingerprint>,
+    confirmed: bool,
 }
 struct CallGuard<'a, O: Os>(&'a Session<O>);
 impl<O: Os> Drop for CallGuard<'_, O> {
@@ -474,11 +481,21 @@ impl<O: Os> Session<O> {
     }
     /// The host's limits on one action: what the driver never does, the fixed
     /// policy, then the host's hook.
-    async fn authorize(&self, cmd: &mut Command<O>) -> Result<Option<ProcessFingerprint>, Refusal> {
+    async fn authorize(&self, cmd: &mut Command<O>) -> Result<Authorized, Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.target.pid;
         if pid == Some(i64::from(std::process::id())) {
             return Err(Refusal::Denied("cannot target Cua Driver itself".into()));
+        }
+        let ends = name == "kill_app";
+        if ends {
+            let pid = pid.and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0);
+            host_process::signal_pid(pid).map_err(ToolResult::from)?;
+            if host_process::hosts_this_runtime(pid) {
+                return Err(Refusal::Denied(
+                    "cannot end the app that embeds Cua Driver".into(),
+                ));
+            }
         }
         if cmd.prompts_os_permission && self.os.capabilities().prompts_for_permissions {
             return Err(protected_refusal(
@@ -501,42 +518,62 @@ impl<O: Os> Session<O> {
                     .await
                     .map_err(ToolResult::from)?;
         }
-        match self.driver.hook.get() {
-            Some(hook) => self.ask_host(hook.as_ref(), cmd).await?,
+        // The process the host is asked about is the one that may end, however
+        // long the answer takes.
+        let process = match pid {
+            Some(pid) if ends => self.os.processes(pid).await,
+            _ => None,
+        };
+        let confirmed = match self.driver.hook.get() {
+            Some(hook) => self.ask_host(hook.as_ref(), cmd, process.as_ref()).await?,
             None if self.policy.require_hook => {
                 return Err(Refusal::Denied(
                     "the host policy requires a hook and none is attached".into(),
                 ))
             }
-            None => {}
-        }
-        Ok(match pid {
-            Some(pid) if cmd.name == "kill_app" => self.os.processes(pid).await,
-            _ => None,
-        })
+            None => false,
+        };
+        Ok(Authorized { process, confirmed })
     }
 
-    async fn ask_host(&self, hook: &dyn HostPolicyHook, cmd: &Command<O>) -> Result<(), Refusal> {
+    /// Returns whether a person had to confirm the action.
+    async fn ask_host(
+        &self,
+        hook: &dyn HostPolicyHook,
+        cmd: &Command<O>,
+        process: Option<&ProcessFingerprint>,
+    ) -> Result<bool, Refusal> {
         let action = self.describe(cmd);
         let held = |code, reason: String| Refusal::from(protected_refusal(code, &reason));
-        match hook.decide(&action).await {
-            HostDecision::Allow => {}
+        let confirmed = match hook.decide(&action).await {
+            HostDecision::Allow => false,
             HostDecision::Deny { reason } => return Err(held("denied_by_host", reason)),
             HostDecision::RequireConfirmation { reason } => {
+                // Nobody can agree to end a process that cannot be told from
+                // a later one with its pid.
+                if cmd.name == "kill_app" && process.is_none_or(|p| p.start_time.is_none()) {
+                    return Err(crate::engine::apps::unproven_process().into());
+                }
                 if !hook.confirm(&action, &reason).await {
                     return Err(held("confirmation_required", reason));
                 }
+                true
             }
-        }
+        };
         // A person can take a while, and the session may be gone by now.
         if self.life.closed() {
             return Err(Refusal::SessionEnded);
         }
-        Ok(())
+        Ok(confirmed)
     }
 
     fn describe(&self, cmd: &Command<O>) -> HostAction {
         use NativeCommand as N;
+        // A tab command names a bound target. Say whose window that is.
+        let bound = match (&cmd.body, &self.driver.services.browser) {
+            (Body::Browser(command), Some(engine)) => engine.bound_to(command),
+            _ => None,
+        };
         let mut action = HostAction {
             verb: if cmd.page_view() {
                 "browser_view".into()
@@ -544,8 +581,8 @@ impl<O: Os> Session<O> {
                 cmd.name.clone()
             },
             session: self.life.label.clone(),
-            pid: cmd.resolved_pid(),
-            window_id: cmd.window(),
+            pid: cmd.resolved_pid().or(bound.map(|(pid, _)| pid)),
+            window_id: cmd.window().or(bound.map(|(_, window)| window)),
             // A point that cannot be mapped is refused before delivery.
             points: cmd.points(&self.os).unwrap_or_default(),
             desktop: cmd.desktop_input(),
@@ -605,11 +642,12 @@ impl<O: Os> Session<O> {
                 .map_err(ToolResult::from)?;
             policy.bind(&mut command);
         }
-        let process = self.authorize(&mut command).await?;
+        let Authorized { process, confirmed } = self.authorize(&mut command).await?;
         let physical = crate::lanes::is_physical_desktop_action(&command.name);
         let lanes = self.lanes(&command).await?;
-        // A queued action can outlive the policy file or a native window.
-        if let Some(policy) = policy.filter(|_| physical) {
+        // A queued or held action can outlive the policy file, its process or
+        // a native window.
+        if let Some(policy) = policy.filter(|_| physical || confirmed) {
             policy
                 .admit(&self.os, &command)
                 .await
@@ -1199,6 +1237,8 @@ mod tests {
     struct Host {
         answers: std::collections::HashMap<&'static str, HostDecision>,
         agrees: bool,
+        /// What happens while the person thinks.
+        meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
         seen: Mutex<Vec<HostAction>>,
     }
     #[async_trait::async_trait]
@@ -1209,6 +1249,9 @@ mod tests {
             answer.cloned().unwrap_or(HostDecision::Allow)
         }
         async fn confirm(&self, _: &HostAction, _: &str) -> bool {
+            if let Some(meanwhile) = &self.meanwhile {
+                meanwhile();
+            }
             self.agrees
         }
     }
@@ -1266,6 +1309,152 @@ mod tests {
             let refused = session.run(launch).await.err().map(code);
             assert_eq!(refused, expected.map(Value::from), "{answer:?}");
         }
+    }
+
+    fn kill(pid: u32) -> KillApp {
+        KillApp(std::num::NonZeroU32::new(pid).unwrap())
+    }
+
+    /// As `kill(2)` arguments these name every process of the user, a process
+    /// group, or the system.
+    #[tokio::test]
+    async fn a_pid_that_names_no_single_process_is_never_ended() {
+        for hooked in [false, true] {
+            let desk = Native::default();
+            let driver = Arc::new(Driver::new(desk.clone(), HostPolicy::default()));
+            let host = Arc::new(Host::default());
+            if hooked {
+                driver.hook.set(host.clone()).ok().unwrap();
+            }
+            let session = driver.session(Default::default());
+            for pid in [1, u32::MAX, u32::MAX - 41, i32::MAX as u32 + 1] {
+                let refused = session.run(kill(pid)).await.err().unwrap();
+                assert_eq!(code(refused), "invalid_arguments", "{pid}");
+            }
+            assert!(desk.0.ended.lock().unwrap().is_empty());
+            assert!(host.seen.lock().unwrap().is_empty());
+            session.run(kill(42)).await.unwrap();
+            assert_eq!(*desk.0.ended.lock().unwrap(), [42]);
+        }
+    }
+
+    /// The pid can go to another process while the person reads the prompt.
+    #[tokio::test]
+    async fn a_confirmed_kill_ends_only_the_process_the_host_was_asked_about() {
+        for (recycled, expected) in [
+            (false, None),
+            (true, Some("protected_resource_scope_stale")),
+        ] {
+            let desk = Native::default();
+            let driver = Arc::new(Driver::new(desk.clone(), HostPolicy::default()));
+            let held = HostDecision::RequireConfirmation {
+                reason: "ask".into(),
+            };
+            let other = desk.clone();
+            let host = Host {
+                answers: [("kill_app", held)].into(),
+                agrees: true,
+                meanwhile: recycled.then(|| {
+                    Box::new(move || {
+                        other.0.generation.fetch_add(1, Ordering::AcqRel);
+                    }) as _
+                }),
+                ..Default::default()
+            };
+            driver.hook.set(Arc::new(host)).ok().unwrap();
+            let session = driver.session(Default::default());
+            let refused = session.run(kill(42)).await.err().map(code);
+            assert_eq!(refused, expected.map(Value::from));
+            let ended = desk.0.ended.lock().unwrap().clone();
+            assert_eq!(ended, if recycled { vec![] } else { vec![42] });
+        }
+    }
+
+    /// Nobody can agree to end something nobody can identify.
+    #[tokio::test]
+    async fn a_held_kill_needs_a_process_that_can_be_told_apart() {
+        let desk = Native::default();
+        desk.0.anonymous.store(true, Ordering::Release);
+        let driver = Arc::new(Driver::new(desk.clone(), HostPolicy::default()));
+        let held = HostDecision::RequireConfirmation {
+            reason: "ask".into(),
+        };
+        let host = Host {
+            answers: [("kill_app", held)].into(),
+            agrees: true,
+            meanwhile: Some(Box::new(|| panic!("asked about an unknown process"))),
+            ..Default::default()
+        };
+        driver.hook.set(Arc::new(host)).ok().unwrap();
+        let session = driver.session(Default::default());
+        let refused = session.run(kill(42)).await.err().map(code);
+        assert_eq!(refused, Some("protected_resource_scope_stale".into()));
+        assert!(desk.0.ended.lock().unwrap().is_empty());
+    }
+
+    /// An exclusion can start to apply while the person reads the prompt, to
+    /// an action that is not input as well.
+    #[tokio::test]
+    async fn exclusions_are_checked_again_after_a_person_agreed() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("policy.yaml");
+        std::fs::write(&file, "excluded_apps: {exclude_pids: [91]}").unwrap();
+        let policy = HostPolicy::from_file(&file).unwrap();
+        let desk = Native::default();
+        let driver = Arc::new(Driver::new(desk.clone(), policy));
+        let held = HostDecision::RequireConfirmation {
+            reason: "ask".into(),
+        };
+        let host = Host {
+            answers: [("kill_app", held)].into(),
+            agrees: true,
+            meanwhile: Some(Box::new(move || {
+                std::fs::write(&file, "excluded_apps: {exclude_pids: [42]}").unwrap();
+            })),
+            ..Default::default()
+        };
+        driver.hook.set(Arc::new(host)).ok().unwrap();
+        let session = driver.session(Default::default());
+        let refused = session.run(kill(42)).await.err().map(code);
+        assert_eq!(refused, Some("permission_denied".into()));
+        assert!(desk.0.ended.lock().unwrap().is_empty());
+    }
+
+    /// Embedded mode is a property of the process, so it gets one of its own.
+    #[test]
+    fn an_embedded_driver_never_ends_its_host() {
+        const CHILD: &str = "CUA_TEST_EMBEDDED_KILL";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "driver::tests::an_embedded_driver_never_ends_its_host";
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .envs([(CHILD, "1"), (crate::EMBEDDED_ENV, "1")])
+                .env(host_process::EMBEDDED_HOST_PID_ENV, "4242")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let desk = Native::default();
+            let driver = Arc::new(Driver::new(desk.clone(), HostPolicy::default()));
+            let session = driver.session(Default::default());
+            #[cfg(unix)]
+            let parent = Some(std::os::unix::process::parent_id());
+            #[cfg(not(unix))]
+            let parent = None;
+            for host in parent.into_iter().chain([4242]) {
+                let refused = session.run(kill(host)).await;
+                let Err(Refusal::Denied(reason)) = refused else {
+                    panic!("ended the host {host}")
+                };
+                assert!(reason.contains("embeds"), "{reason}");
+            }
+            assert!(desk.0.ended.lock().unwrap().is_empty());
+            session.run(kill(42)).await.unwrap();
+        });
     }
 
     /// A host that must attach its rules first is never skipped.

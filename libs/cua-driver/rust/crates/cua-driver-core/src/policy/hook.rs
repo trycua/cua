@@ -16,6 +16,8 @@ pub struct HostAction {
     pub verb: String,
     /// The caller's session label.
     pub session: Option<String>,
+    /// The process the action is for. A `browser_cdp` names a bound target,
+    /// and gets the browser and window of that one.
     pub pid: Option<u32>,
     pub window_id: Option<u64>,
     /// The control the caller named. `None` for a point or the focused
@@ -58,6 +60,12 @@ pub enum HostDecision {
 
 /// A trusted host's rules. Nothing in MCP, the CLI or a tool argument can set,
 /// replace or skip it.
+///
+/// It decides about what reaches apps and the desktop. `start_session`,
+/// `get_session`, `list_sessions` and `end_session` only keep the driver's own
+/// books and are not asked about, nor does
+/// [`require_hook`](super::HostPolicy::require_hook) hold them. A host that
+/// wants them off uses [`disabled_tools`](super::HostPolicy::disabled_tools).
 #[async_trait]
 pub trait HostPolicyHook: Send + Sync + 'static {
     /// Called once per action. Reads are included, with
@@ -67,7 +75,8 @@ pub trait HostPolicyHook: Send + Sync + 'static {
     /// Ask a person about an action [`decide`](Self::decide) held. By default
     /// nobody is there, and the action is refused as `confirmation_required`.
     /// The action runs only after this returns `true`, and its target is
-    /// checked again first.
+    /// checked against the exclusions again first. A held `kill_app` ends only
+    /// the process that had the pid when the host was asked.
     async fn confirm(&self, _action: &HostAction, _reason: &str) -> bool {
         false
     }

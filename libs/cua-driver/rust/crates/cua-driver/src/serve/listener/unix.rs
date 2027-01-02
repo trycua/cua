@@ -160,12 +160,10 @@ fn authenticate_embedded_host_connection(stream: &UnixStream) -> anyhow::Result<
         .peer_cred()
         .map_err(|error| anyhow::anyhow!("read trusted host peer credentials: {error}"))?
         .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
         .ok_or_else(|| anyhow::anyhow!("trusted host peer PID is unavailable"))?;
-    let expected_parent = unsafe { libc::getppid() };
-    if peer_pid != expected_parent {
-        anyhow::bail!(
-            "trusted service session peer pid {peer_pid} does not match embedded host pid {expected_parent}"
-        );
+    if !cua_driver_core::host_process::is_embedding_host(peer_pid) {
+        anyhow::bail!("peer pid {peer_pid} is not the process that embeds this daemon");
     }
     Ok(())
 }

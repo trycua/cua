@@ -135,6 +135,10 @@ impl DriverRuntime {
             || build_registry(&options),
         );
         wire.narrow(&options.policy);
+        let prompts = wire
+            .policy()
+            .automation_default(options.host_owns_permission_ux);
+        wire.narrow(&prompts);
         if let Some(hook) = options.policy_hook {
             wire.set_policy_hook(hook)
                 .map_err(RuntimeCreateError::Policy)?;

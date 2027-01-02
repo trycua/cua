@@ -56,6 +56,53 @@ fn window_server_order_controls_occlusion_but_never_overrides_exclusions() {
     }
 }
 
+/// The whole inventory reaches the desktop hit test, whatever the layer.
+#[test]
+fn input_surfaces_keep_every_layer_and_only_proven_windows_absorb() {
+    use crate::windows::fixture;
+    let screen = [0., 0., 800., 600.];
+    let mut glass = fixture(50, 5, 0, screen);
+    glass.alpha = 0.5;
+    let stack = || {
+        vec![
+            fixture(10, 1, 101, screen),
+            fixture(20, 2, 25, [700., 0., 30., 24.]),
+            fixture(30, 3, 3, screen),
+            fixture(40, 4, 0, screen),
+            glass.clone(),
+            fixture(60, 6, 0, screen),
+            fixture(70, 7, -2147483623, screen),
+        ]
+    };
+    let asked = std::cell::RefCell::new(Vec::new());
+    // 40 ignores the mouse, so the hit test goes on to the next window.
+    let found = receivers(stack(), &CaptureFilter::default(), |x, y, below| {
+        asked.borrow_mut().push((x, y, below));
+        Some(60)
+    });
+    let rows: Vec<_> = found
+        .iter()
+        .map(|s| (s.window.id, s.depth.unwrap(), s.absorbs))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (10, 0, false),
+            (20, 1, false),
+            (30, 2, false),
+            (40, 3, false),
+            (50, 4, false),
+            (60, 5, true),
+            (70, 6, false)
+        ]
+    );
+    // Each window is looked for right behind the one in front of it.
+    assert_eq!(*asked.borrow(), [(400., 300., 30), (400., 300., 50)]);
+    // Without the hit test nothing is proven.
+    let found = receivers(stack(), &CaptureFilter::default(), |_, _, _| None);
+    assert!(found.iter().all(|surface| !surface.absorbs));
+}
+
 #[test]
 fn the_fallback_refuses_a_menu_bar_it_cannot_verify() {
     let policy = CaptureFilter {

@@ -314,7 +314,8 @@ pub(crate) async fn run(item: Equivalent, subject: Subject<'_>) -> Result<Ran, R
     // key first, confirmed, or refuse: never act on another window (CUA-1767).
     let key_scope = acquire_key_scope(pid, Some(wid), false, KeyScopeHints::default()).await?;
     let focused = focus_subject(&subject).await?;
-    let ran = run_in_background(pid, wid, item.path, Some(item.combo), false).await;
+    let may_prompt = subject.call.automation_prompts;
+    let ran = run_in_background(pid, wid, item.path, Some(item.combo), false, may_prompt).await;
     // LibreOffice's VCL (#5306) and a focused sheet (#10054) handle shortcuts themselves. The
     // status is read again, so that a sheet that closed meanwhile fails closed.
     if allows_key_fallback(&ran) {

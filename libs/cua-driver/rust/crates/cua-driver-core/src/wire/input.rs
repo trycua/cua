@@ -150,6 +150,19 @@ impl<B: Os, T> Input<B, T> {
             } else {
                 call.desktop_scope && args.get("window_id").is_none()
             };
+        // A coordinate that is not a number is refused as well: without
+        // it the keys would go to whatever holds the focus.
+        let pointed = ["x", "y"].iter().any(|axis| !args[*axis].is_null());
+        if desktop && pointed {
+            // A press there need not move the focus, so the keys could reach
+            // an app that nobody checked.
+            return Err(invalid_arguments(
+                name,
+                "desktop keys go to the focused app and take no x and y. Click the point first, \
+                 then send the keys without one",
+                &["scope:\"desktop\" without x, y, pid and window_id"],
+            ));
+        }
         let action = parse(desktop, &mut call)?;
         let pid = if desktop || windows_alone && args.get("pid").is_none() {
             0
@@ -157,21 +170,16 @@ impl<B: Os, T> Input<B, T> {
             target_pid(os, args, &call)?
         };
         let input = Self::resolve(os, args, call, action, desktop, pid)?;
-        if !desktop {
-            // A coordinate that is not a number is refused as well: without
-            // it the keys would go to whatever holds the focus.
-            let given = |name: &str| !args[name].is_null();
-            if (given("x") || given("y")) && input.point.is_none() {
-                return Err(invalid_pointer_arguments(
-                    name,
-                    "x and y must be passed together (a pixel focus point), or neither",
-                ));
-            }
-            if input.point.is_some() && input.index().is_some() {
-                return Err(ToolResult::error(format!(
-                    "Pass either element_token (ax) or x,y (px) to {name}, not both."
-                )));
-            }
+        if pointed && input.point.is_none() {
+            return Err(invalid_pointer_arguments(
+                name,
+                "x and y must be passed together (a pixel focus point), or neither",
+            ));
+        }
+        if input.point.is_some() && input.index().is_some() {
+            return Err(ToolResult::error(format!(
+                "Pass either element_token (ax) or x,y (px) to {name}, not both."
+            )));
         }
         Ok(input)
     }
@@ -270,11 +278,14 @@ impl<B: Os> Input<B, String> {
 }
 
 pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
-    let accepted = [
+    invalid_arguments(tool, detail, &[
         "pid + element_token from get_window_state",
         "pid/window_id + x + y (window-local pixels of window_id; coordinate_frame:\"desktop\" for screen pixels)",
         "x + y + scope:\"desktop\" (screen pixels, no pid)",
-    ];
+    ])
+}
+
+fn invalid_arguments(tool: &str, detail: &str, accepted: &[&str]) -> ToolResult {
     ToolResult::error(format!(
         "{tool}: invalid arguments: {detail}. Accepted forms: {}. No input was sent.",
         accepted.join("; ")

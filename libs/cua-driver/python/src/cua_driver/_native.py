@@ -2454,6 +2454,31 @@ class _UniffiFfiConverterTypeCaptureFilter(_UniffiConverterRustBuffer):
         _UniffiFfiConverterSequenceUInt64.write(value.include_window_ids, buf)
         _UniffiFfiConverterBoolean.write(value.include_menu_bar, buf)
 
+class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterBoolean.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterBoolean.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterBoolean.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class ExcludedAppsPolicy:
     def __init__(self, *, password_managers:bool = False, exclude_bundle_ids:typing.List[str] = _DEFAULT, exclude_pids:typing.List[int] = _DEFAULT):
@@ -2534,11 +2559,15 @@ class DriverPolicy:
     process's own policy files allow. For a say in single actions, pass a
     [`DriverPolicyHook`].
 """
-    def __init__(self, *, desktop:bool = True, foreground:bool = True, existing_browser_profiles:bool = True, security_prompts:bool = False, disabled_tools:typing.List[str] = _DEFAULT, excluded_apps:typing.Optional[ExcludedAppsPolicy] = _DEFAULT):
+    def __init__(self, *, desktop:bool = True, foreground:bool = True, existing_browser_profiles:bool = True, security_prompts:bool = False, automation_prompts:typing.Optional[bool] = _DEFAULT, disabled_tools:typing.List[str] = _DEFAULT, excluded_apps:typing.Optional[ExcludedAppsPolicy] = _DEFAULT):
         self.desktop = desktop
         self.foreground = foreground
         self.existing_browser_profiles = existing_browser_profiles
         self.security_prompts = security_prompts
+        if automation_prompts is _DEFAULT:
+            self.automation_prompts = None
+        else:
+            self.automation_prompts = automation_prompts
         if disabled_tools is _DEFAULT:
             self.disabled_tools = []
         else:
@@ -2552,7 +2581,7 @@ class DriverPolicy:
 
 
     def __str__(self):
-        return "DriverPolicy(desktop={}, foreground={}, existing_browser_profiles={}, security_prompts={}, disabled_tools={}, excluded_apps={})".format(self.desktop, self.foreground, self.existing_browser_profiles, self.security_prompts, self.disabled_tools, self.excluded_apps)
+        return "DriverPolicy(desktop={}, foreground={}, existing_browser_profiles={}, security_prompts={}, automation_prompts={}, disabled_tools={}, excluded_apps={})".format(self.desktop, self.foreground, self.existing_browser_profiles, self.security_prompts, self.automation_prompts, self.disabled_tools, self.excluded_apps)
     def __eq__(self, other):
         if self.desktop != other.desktop:
             return False
@@ -2561,6 +2590,8 @@ class DriverPolicy:
         if self.existing_browser_profiles != other.existing_browser_profiles:
             return False
         if self.security_prompts != other.security_prompts:
+            return False
+        if self.automation_prompts != other.automation_prompts:
             return False
         if self.disabled_tools != other.disabled_tools:
             return False
@@ -2576,6 +2607,7 @@ class _UniffiFfiConverterTypeDriverPolicy(_UniffiConverterRustBuffer):
             foreground=_UniffiFfiConverterBoolean.read(buf),
             existing_browser_profiles=_UniffiFfiConverterBoolean.read(buf),
             security_prompts=_UniffiFfiConverterBoolean.read(buf),
+            automation_prompts=_UniffiFfiConverterOptionalBoolean.read(buf),
             disabled_tools=_UniffiFfiConverterSequenceString.read(buf),
             excluded_apps=_UniffiFfiConverterOptionalTypeExcludedAppsPolicy.read(buf),
         )
@@ -2586,6 +2618,7 @@ class _UniffiFfiConverterTypeDriverPolicy(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.check_lower(value.foreground)
         _UniffiFfiConverterBoolean.check_lower(value.existing_browser_profiles)
         _UniffiFfiConverterBoolean.check_lower(value.security_prompts)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.automation_prompts)
         _UniffiFfiConverterSequenceString.check_lower(value.disabled_tools)
         _UniffiFfiConverterOptionalTypeExcludedAppsPolicy.check_lower(value.excluded_apps)
 
@@ -2595,6 +2628,7 @@ class _UniffiFfiConverterTypeDriverPolicy(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.foreground, buf)
         _UniffiFfiConverterBoolean.write(value.existing_browser_profiles, buf)
         _UniffiFfiConverterBoolean.write(value.security_prompts, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.automation_prompts, buf)
         _UniffiFfiConverterSequenceString.write(value.disabled_tools, buf)
         _UniffiFfiConverterOptionalTypeExcludedAppsPolicy.write(value.excluded_apps, buf)
 
@@ -3608,9 +3642,462 @@ class _UniffiFfiConverterTypeEmbeddedDriverExit(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalInt32.write(value.code, buf)
         _UniffiFfiConverterBoolean.write(value.success, buf)
 
+
+
+
+
+
+class DriverPolicyDecision:
+    def __init__(self):
+        raise RuntimeError("DriverPolicyDecision cannot be instantiated directly")
+
+    # Each enum variant is a nested class of the enum itself.
+    @dataclass
+    class ALLOW:
+
+        def __init__(self, ):
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "DriverPolicyDecision.ALLOW()".format()
+        def __eq__(self, other):
+            if not isinstance(other, DriverPolicyDecision):
+                return NotImplemented
+            if not other.is_ALLOW():
+                return False
+            return True
+
+    @dataclass
+    class DENY:
+
+        def __init__(self, reason:str):
+            self.reason = reason
+
+
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "DriverPolicyDecision.DENY(reason={})".format(self.reason)
+        def __eq__(self, other):
+            if not isinstance(other, DriverPolicyDecision):
+                return NotImplemented
+            if not other.is_DENY():
+                return False
+            if self.reason != other.reason:
+                return False
+            return True
+
+    @dataclass
+    class REQUIRE_CONFIRMATION:
+        """
+        The driver calls [`DriverPolicyHook::confirm`] before it acts.
+"""
+
+        def __init__(self, reason:str):
+            self.reason = reason
+
+
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "DriverPolicyDecision.REQUIRE_CONFIRMATION(reason={})".format(self.reason)
+        def __eq__(self, other):
+            if not isinstance(other, DriverPolicyDecision):
+                return NotImplemented
+            if not other.is_REQUIRE_CONFIRMATION():
+                return False
+            if self.reason != other.reason:
+                return False
+            return True
+
+
+
+    # For each variant, we have `is_NAME` and `is_name` methods for easily checking
+    # whether an instance is that variant.
+    def is_ALLOW(self) -> bool:
+        return isinstance(self, DriverPolicyDecision.ALLOW)
+    def is_allow(self) -> bool:
+        return isinstance(self, DriverPolicyDecision.ALLOW)
+    def is_DENY(self) -> bool:
+        return isinstance(self, DriverPolicyDecision.DENY)
+    def is_deny(self) -> bool:
+        return isinstance(self, DriverPolicyDecision.DENY)
+    def is_REQUIRE_CONFIRMATION(self) -> bool:
+        return isinstance(self, DriverPolicyDecision.REQUIRE_CONFIRMATION)
+    def is_require_confirmation(self) -> bool:
+        return isinstance(self, DriverPolicyDecision.REQUIRE_CONFIRMATION)
+
+
+# Now, a little trick - we make each nested variant class be a subclass of the main
+# enum class, so that method calls and instance checks etc will work intuitively.
+# We might be able to do this a little more neatly with a metaclass, but this'll do.
+DriverPolicyDecision.ALLOW = type("DriverPolicyDecision.ALLOW", (DriverPolicyDecision.ALLOW, DriverPolicyDecision,), {})  # type: ignore
+DriverPolicyDecision.DENY = type("DriverPolicyDecision.DENY", (DriverPolicyDecision.DENY, DriverPolicyDecision,), {})  # type: ignore
+DriverPolicyDecision.REQUIRE_CONFIRMATION = type("DriverPolicyDecision.REQUIRE_CONFIRMATION", (DriverPolicyDecision.REQUIRE_CONFIRMATION, DriverPolicyDecision,), {})  # type: ignore
+
+
+
+
+class _UniffiFfiConverterTypeDriverPolicyDecision(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DriverPolicyDecision.ALLOW(
+            )
+        if variant == 2:
+            return DriverPolicyDecision.DENY(
+                _UniffiFfiConverterString.read(buf),
+            )
+        if variant == 3:
+            return DriverPolicyDecision.REQUIRE_CONFIRMATION(
+                _UniffiFfiConverterString.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value.is_ALLOW():
+            return
+        if value.is_DENY():
+            _UniffiFfiConverterString.check_lower(value.reason)
+            return
+        if value.is_REQUIRE_CONFIRMATION():
+            _UniffiFfiConverterString.check_lower(value.reason)
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value.is_ALLOW():
+            buf.write_i32(1)
+        if value.is_DENY():
+            buf.write_i32(2)
+            _UniffiFfiConverterString.write(value.reason, buf)
+        if value.is_REQUIRE_CONFIRMATION():
+            buf.write_i32(3)
+            _UniffiFfiConverterString.write(value.reason, buf)
+
+
+
+
+
+# DriverPolicyHookError
+# We want to define each variant as a nested class that's also a subclass,
+# which is tricky in Python.  To accomplish this we're going to create each
+# class separately, then manually add the child classes to the base class's
+# __dict__.  All of this happens in dummy class to avoid polluting the module
+# namespace.
+class DriverPolicyHookError(Exception):
+    pass
+
+_UniffiTempDriverPolicyHookError = DriverPolicyHookError
+
+class DriverPolicyHookError:  # type: ignore
+
+    class Failed(_UniffiTempDriverPolicyHookError):
+
+        def __init__(self, reason):
+            super().__init__(", ".join([
+                "reason={!r}".format(reason),
+            ]))
+            self.reason = reason
+
+        def __repr__(self):
+            return "DriverPolicyHookError.Failed({})".format(str(self))
+    _UniffiTempDriverPolicyHookError.Failed = Failed # type: ignore
+
+DriverPolicyHookError = _UniffiTempDriverPolicyHookError # type: ignore
+del _UniffiTempDriverPolicyHookError
+
+
+class _UniffiFfiConverterTypeDriverPolicyHookError(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return DriverPolicyHookError.Failed(
+                _UniffiFfiConverterString.read(buf),
+            )
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if isinstance(value, DriverPolicyHookError.Failed):
+            _UniffiFfiConverterString.check_lower(value.reason)
+            return
+
+    @staticmethod
+    def write(value, buf):
+        if isinstance(value, DriverPolicyHookError.Failed):
+            buf.write_i32(1)
+            _UniffiFfiConverterString.write(value.reason, buf)
+
+
+class DriverPolicyHook():
+    """
+    A trusted application's rules for its driver. An error refuses the action.
+"""
+
+    async def decide(self, action: DriverPolicyAction) -> DriverPolicyDecision:
+        raise NotImplementedError
+    async def confirm(self, action: DriverPolicyAction,reason: str) -> bool:
+        """
+        Ask a person about a held action. Return false when nobody can answer.
+"""
+        raise NotImplementedError
+
+class DriverPolicyHookImpl(DriverPolicyHook):
+    """
+    A trusted application's rules for its driver. An error refuses the action.
+"""
+
+    _handle: ctypes.c_uint64
+
+    def __init__(self, *args, **kwargs):
+        raise ValueError("This class has no default constructor")
+
+    def __del__(self):
+        # In case of partial initialization of instances.
+        handle = getattr(self, "_handle", None)
+        if handle is not None:
+            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverpolicyhook, handle)
+
+    def _uniffi_clone_handle(self):
+        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverpolicyhook, self._handle)
+
+    # Used by alternative constructors or any methods which return this type.
+    @classmethod
+    def _uniffi_make_instance(cls, handle):
+        # Lightly yucky way to bypass the usual __init__ logic
+        # and just create a new instance with the required handle.
+        inst = cls.__new__(cls)
+        inst._handle = handle
+        return inst
+    async def decide(self, action: DriverPolicyAction) -> DriverPolicyDecision:
+
+        _UniffiFfiConverterTypeDriverPolicyAction.check_lower(action)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeDriverPolicyAction.lower(action),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterTypeDriverPolicyDecision.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverPolicyHookError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driverpolicyhook_decide(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def confirm(self, action: DriverPolicyAction,reason: str) -> bool:
+        """
+        Ask a person about a held action. Return false when nobody can answer.
+"""
+
+        _UniffiFfiConverterTypeDriverPolicyAction.check_lower(action)
+
+        _UniffiFfiConverterString.check_lower(reason)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterTypeDriverPolicyAction.lower(action),
+            _UniffiFfiConverterString.lower(reason),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterBoolean.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverPolicyHookError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driverpolicyhook_confirm(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_i8,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_i8,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_i8,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+
+
+
+
+# Put all the bits inside a class to keep the top-level namespace clean
+class _UniffiTraitImplDriverPolicyHookImpl:
+    # For each method, generate a callback function to pass to Rust
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK_METHOD0
+    def decide(
+            uniffi_handle,
+            action,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeDriverPolicyHook._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeDriverPolicyAction.lift(action), )
+            uniffi_method = uniffi_obj.decide
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiFfiConverterTypeDriverPolicyDecision.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultRustBuffer(
+                    _UniffiRustBuffer.default(),
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_trait_interface_call_async_with_error(
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            DriverPolicyHookError,
+            _UniffiFfiConverterTypeDriverPolicyHookError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK_METHOD1
+    def confirm(
+            uniffi_handle,
+            action,
+            reason,
+            uniffi_future_callback,
+            uniffi_callback_data,
+            uniffi_out_dropped_callback,
+        ):
+        uniffi_obj = _UniffiFfiConverterTypeDriverPolicyHook._handle_map.get(uniffi_handle)
+        def make_call():
+            uniffi_args = (_UniffiFfiConverterTypeDriverPolicyAction.lift(action), _UniffiFfiConverterString.lift(reason), )
+            uniffi_method = uniffi_obj.confirm
+            return uniffi_method(*uniffi_args)
+        def handle_success(return_value):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultI8(
+                    _UniffiFfiConverterBoolean.lower(return_value),
+                    _UniffiRustCallStatus.default()
+                )
+            )
+
+        def handle_error(status_code, rust_buffer):
+            uniffi_future_callback(
+                uniffi_callback_data,
+                _UniffiForeignFutureResultI8(
+                    0,
+                    _UniffiRustCallStatus(status_code, rust_buffer),
+                )
+            )
+        _uniffi_trait_interface_call_async_with_error(
+            make_call,
+            uniffi_out_dropped_callback,
+            handle_success,
+            handle_error,
+            DriverPolicyHookError,
+            _UniffiFfiConverterTypeDriverPolicyHookError.lower,
+        )
+
+    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK
+    def _uniffi_free(uniffi_handle):
+        _UniffiFfiConverterTypeDriverPolicyHook._handle_map.remove(uniffi_handle)
+
+    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK
+    def _uniffi_clone(uniffi_handle):
+        return _UniffiFfiConverterTypeDriverPolicyHook._handle_map.clone(uniffi_handle)
+
+    # Generate the FFI VTable.  This has a field for each callback interface method.
+    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkDriverPolicyHook(
+        _uniffi_free,
+        _uniffi_clone,
+        decide,
+        confirm,
+    )
+    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
+    # or else bad things will happen when Rust tries to access it.
+    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverpolicyhook(ctypes.byref(_uniffi_vtable))
+
+class _UniffiFfiConverterTypeDriverPolicyHook:
+    _handle_map = _UniffiHandleMap()
+
+    @staticmethod
+    def lift(value: int):
+        if (value & 1) == 0:
+            # Rust-generated handle, construct a new class that uses the handle to implement the
+            # interface
+            return DriverPolicyHookImpl._uniffi_make_instance(value)
+        else:
+            # Python-generated handle, get the object from the handle map
+            return _UniffiFfiConverterTypeDriverPolicyHook._handle_map.remove(value)
+
+    @staticmethod
+    def check_lower(value: DriverPolicyHook):
+        if not isinstance(value, DriverPolicyHook):
+            raise TypeError("Expected DriverPolicyHook subclass, {} found".format(type(value).__name__))
+
+    @staticmethod
+    def lower(value: DriverPolicyHook):
+         if isinstance(value, DriverPolicyHookImpl):
+            # Rust-implementated object.  Clone the handle and return it
+            return value._uniffi_clone_handle()
+         else:
+            # Python-implementated object, generate a new vtable handle and return that.
+            return _UniffiFfiConverterTypeDriverPolicyHook._handle_map.insert(value)
+
+    @classmethod
+    def read(cls, buf: _UniffiRustBuffer):
+        ptr = buf.read_u64()
+        if ptr == 0:
+            raise InternalError("Raw handle value was null")
+        return cls.lift(ptr)
+
+    @classmethod
+    def write(cls, value: DriverPolicyHook, buf: _UniffiRustBuffer):
+        buf.write_u64(cls.lower(value))
+
+class _UniffiFfiConverterOptionalTypeDriverPolicyHook(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeDriverPolicyHook.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeDriverPolicyHook.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeDriverPolicyHook.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class EmbeddedDriverHostOptions:
-    def __init__(self, *, binary_path:str, host_bundle_id:str, socket_path:typing.Optional[str], startup_timeout_ms:typing.Optional[int], shutdown_timeout_ms:typing.Optional[int], environment:typing.List[EmbeddedEnvironmentVariable], inherit_stderr:bool, no_overlay:bool = False, capture_stderr:bool = False):
+    def __init__(self, *, binary_path:str, host_bundle_id:str, socket_path:typing.Optional[str], startup_timeout_ms:typing.Optional[int], shutdown_timeout_ms:typing.Optional[int], environment:typing.List[EmbeddedEnvironmentVariable], inherit_stderr:bool, no_overlay:bool = False, capture_stderr:bool = False, require_hook:bool = False, policy_hook:typing.Optional[DriverPolicyHook] = _DEFAULT):
         self.binary_path = binary_path
         self.host_bundle_id = host_bundle_id
         self.socket_path = socket_path
@@ -3620,12 +4107,17 @@ class EmbeddedDriverHostOptions:
         self.inherit_stderr = inherit_stderr
         self.no_overlay = no_overlay
         self.capture_stderr = capture_stderr
+        self.require_hook = require_hook
+        if policy_hook is _DEFAULT:
+            self.policy_hook = None
+        else:
+            self.policy_hook = policy_hook
 
 
 
 
     def __str__(self):
-        return "EmbeddedDriverHostOptions(binary_path={}, host_bundle_id={}, socket_path={}, startup_timeout_ms={}, shutdown_timeout_ms={}, environment={}, inherit_stderr={}, no_overlay={}, capture_stderr={})".format(self.binary_path, self.host_bundle_id, self.socket_path, self.startup_timeout_ms, self.shutdown_timeout_ms, self.environment, self.inherit_stderr, self.no_overlay, self.capture_stderr)
+        return "EmbeddedDriverHostOptions(binary_path={}, host_bundle_id={}, socket_path={}, startup_timeout_ms={}, shutdown_timeout_ms={}, environment={}, inherit_stderr={}, no_overlay={}, capture_stderr={}, require_hook={}, policy_hook={})".format(self.binary_path, self.host_bundle_id, self.socket_path, self.startup_timeout_ms, self.shutdown_timeout_ms, self.environment, self.inherit_stderr, self.no_overlay, self.capture_stderr, self.require_hook, self.policy_hook)
     def __eq__(self, other):
         if self.binary_path != other.binary_path:
             return False
@@ -3645,6 +4137,10 @@ class EmbeddedDriverHostOptions:
             return False
         if self.capture_stderr != other.capture_stderr:
             return False
+        if self.require_hook != other.require_hook:
+            return False
+        if self.policy_hook != other.policy_hook:
+            return False
         return True
 
 class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffer):
@@ -3660,6 +4156,8 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
             inherit_stderr=_UniffiFfiConverterBoolean.read(buf),
             no_overlay=_UniffiFfiConverterBoolean.read(buf),
             capture_stderr=_UniffiFfiConverterBoolean.read(buf),
+            require_hook=_UniffiFfiConverterBoolean.read(buf),
+            policy_hook=_UniffiFfiConverterOptionalTypeDriverPolicyHook.read(buf),
         )
 
     @staticmethod
@@ -3673,6 +4171,8 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
         _UniffiFfiConverterBoolean.check_lower(value.inherit_stderr)
         _UniffiFfiConverterBoolean.check_lower(value.no_overlay)
         _UniffiFfiConverterBoolean.check_lower(value.capture_stderr)
+        _UniffiFfiConverterBoolean.check_lower(value.require_hook)
+        _UniffiFfiConverterOptionalTypeDriverPolicyHook.check_lower(value.policy_hook)
 
     @staticmethod
     def write(value, buf):
@@ -3685,6 +4185,8 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
         _UniffiFfiConverterBoolean.write(value.inherit_stderr, buf)
         _UniffiFfiConverterBoolean.write(value.no_overlay, buf)
         _UniffiFfiConverterBoolean.write(value.capture_stderr, buf)
+        _UniffiFfiConverterBoolean.write(value.require_hook, buf)
+        _UniffiFfiConverterOptionalTypeDriverPolicyHook.write(value.policy_hook, buf)
 
 @dataclass
 class ForeignDriverChannelIdentity:
@@ -5088,209 +5590,6 @@ class _UniffiFfiConverterTypeDriverExecutionMode(_UniffiConverterRustBuffer):
             buf.write_i32(4)
 
 
-
-
-
-
-
-
-class DriverPolicyDecision:
-    def __init__(self):
-        raise RuntimeError("DriverPolicyDecision cannot be instantiated directly")
-
-    # Each enum variant is a nested class of the enum itself.
-    @dataclass
-    class ALLOW:
-
-        def __init__(self, ):
-            pass
-
-
-
-
-
-        def __str__(self):
-            return "DriverPolicyDecision.ALLOW()".format()
-        def __eq__(self, other):
-            if not isinstance(other, DriverPolicyDecision):
-                return NotImplemented
-            if not other.is_ALLOW():
-                return False
-            return True
-
-    @dataclass
-    class DENY:
-
-        def __init__(self, reason:str):
-            self.reason = reason
-
-
-            pass
-
-
-
-
-
-        def __str__(self):
-            return "DriverPolicyDecision.DENY(reason={})".format(self.reason)
-        def __eq__(self, other):
-            if not isinstance(other, DriverPolicyDecision):
-                return NotImplemented
-            if not other.is_DENY():
-                return False
-            if self.reason != other.reason:
-                return False
-            return True
-
-    @dataclass
-    class REQUIRE_CONFIRMATION:
-        """
-        The driver calls [`DriverPolicyHook::confirm`] before it acts.
-"""
-
-        def __init__(self, reason:str):
-            self.reason = reason
-
-
-            pass
-
-
-
-
-
-        def __str__(self):
-            return "DriverPolicyDecision.REQUIRE_CONFIRMATION(reason={})".format(self.reason)
-        def __eq__(self, other):
-            if not isinstance(other, DriverPolicyDecision):
-                return NotImplemented
-            if not other.is_REQUIRE_CONFIRMATION():
-                return False
-            if self.reason != other.reason:
-                return False
-            return True
-
-
-
-    # For each variant, we have `is_NAME` and `is_name` methods for easily checking
-    # whether an instance is that variant.
-    def is_ALLOW(self) -> bool:
-        return isinstance(self, DriverPolicyDecision.ALLOW)
-    def is_allow(self) -> bool:
-        return isinstance(self, DriverPolicyDecision.ALLOW)
-    def is_DENY(self) -> bool:
-        return isinstance(self, DriverPolicyDecision.DENY)
-    def is_deny(self) -> bool:
-        return isinstance(self, DriverPolicyDecision.DENY)
-    def is_REQUIRE_CONFIRMATION(self) -> bool:
-        return isinstance(self, DriverPolicyDecision.REQUIRE_CONFIRMATION)
-    def is_require_confirmation(self) -> bool:
-        return isinstance(self, DriverPolicyDecision.REQUIRE_CONFIRMATION)
-
-
-# Now, a little trick - we make each nested variant class be a subclass of the main
-# enum class, so that method calls and instance checks etc will work intuitively.
-# We might be able to do this a little more neatly with a metaclass, but this'll do.
-DriverPolicyDecision.ALLOW = type("DriverPolicyDecision.ALLOW", (DriverPolicyDecision.ALLOW, DriverPolicyDecision,), {})  # type: ignore
-DriverPolicyDecision.DENY = type("DriverPolicyDecision.DENY", (DriverPolicyDecision.DENY, DriverPolicyDecision,), {})  # type: ignore
-DriverPolicyDecision.REQUIRE_CONFIRMATION = type("DriverPolicyDecision.REQUIRE_CONFIRMATION", (DriverPolicyDecision.REQUIRE_CONFIRMATION, DriverPolicyDecision,), {})  # type: ignore
-
-
-
-
-class _UniffiFfiConverterTypeDriverPolicyDecision(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return DriverPolicyDecision.ALLOW(
-            )
-        if variant == 2:
-            return DriverPolicyDecision.DENY(
-                _UniffiFfiConverterString.read(buf),
-            )
-        if variant == 3:
-            return DriverPolicyDecision.REQUIRE_CONFIRMATION(
-                _UniffiFfiConverterString.read(buf),
-            )
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value.is_ALLOW():
-            return
-        if value.is_DENY():
-            _UniffiFfiConverterString.check_lower(value.reason)
-            return
-        if value.is_REQUIRE_CONFIRMATION():
-            _UniffiFfiConverterString.check_lower(value.reason)
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value.is_ALLOW():
-            buf.write_i32(1)
-        if value.is_DENY():
-            buf.write_i32(2)
-            _UniffiFfiConverterString.write(value.reason, buf)
-        if value.is_REQUIRE_CONFIRMATION():
-            buf.write_i32(3)
-            _UniffiFfiConverterString.write(value.reason, buf)
-
-
-
-
-
-# DriverPolicyHookError
-# We want to define each variant as a nested class that's also a subclass,
-# which is tricky in Python.  To accomplish this we're going to create each
-# class separately, then manually add the child classes to the base class's
-# __dict__.  All of this happens in dummy class to avoid polluting the module
-# namespace.
-class DriverPolicyHookError(Exception):
-    pass
-
-_UniffiTempDriverPolicyHookError = DriverPolicyHookError
-
-class DriverPolicyHookError:  # type: ignore
-
-    class Failed(_UniffiTempDriverPolicyHookError):
-
-        def __init__(self, reason):
-            super().__init__(", ".join([
-                "reason={!r}".format(reason),
-            ]))
-            self.reason = reason
-
-        def __repr__(self):
-            return "DriverPolicyHookError.Failed({})".format(str(self))
-    _UniffiTempDriverPolicyHookError.Failed = Failed # type: ignore
-
-DriverPolicyHookError = _UniffiTempDriverPolicyHookError # type: ignore
-del _UniffiTempDriverPolicyHookError
-
-
-class _UniffiFfiConverterTypeDriverPolicyHookError(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return DriverPolicyHookError.Failed(
-                _UniffiFfiConverterString.read(buf),
-            )
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if isinstance(value, DriverPolicyHookError.Failed):
-            _UniffiFfiConverterString.check_lower(value.reason)
-            return
-
-    @staticmethod
-    def write(value, buf):
-        if isinstance(value, DriverPolicyHookError.Failed):
-            buf.write_i32(1)
-            _UniffiFfiConverterString.write(value.reason, buf)
 
 
 
@@ -7714,231 +8013,6 @@ class _UniffiFfiConverterTypeDriverActivityObserver:
         buf.write_u64(cls.lower(value))
 
 
-class DriverPolicyHook():
-    """
-    A trusted application's rules for its driver. An error refuses the action.
-"""
-
-    async def decide(self, action: DriverPolicyAction) -> DriverPolicyDecision:
-        raise NotImplementedError
-    async def confirm(self, action: DriverPolicyAction,reason: str) -> bool:
-        """
-        Ask a person about a held action. Return false when nobody can answer.
-"""
-        raise NotImplementedError
-
-class DriverPolicyHookImpl(DriverPolicyHook):
-    """
-    A trusted application's rules for its driver. An error refuses the action.
-"""
-
-    _handle: ctypes.c_uint64
-
-    def __init__(self, *args, **kwargs):
-        raise ValueError("This class has no default constructor")
-
-    def __del__(self):
-        # In case of partial initialization of instances.
-        handle = getattr(self, "_handle", None)
-        if handle is not None:
-            _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_free_driverpolicyhook, handle)
-
-    def _uniffi_clone_handle(self):
-        return _uniffi_rust_call(_UniffiLib.uniffi_cua_driver_sdk_fn_clone_driverpolicyhook, self._handle)
-
-    # Used by alternative constructors or any methods which return this type.
-    @classmethod
-    def _uniffi_make_instance(cls, handle):
-        # Lightly yucky way to bypass the usual __init__ logic
-        # and just create a new instance with the required handle.
-        inst = cls.__new__(cls)
-        inst._handle = handle
-        return inst
-    async def decide(self, action: DriverPolicyAction) -> DriverPolicyDecision:
-
-        _UniffiFfiConverterTypeDriverPolicyAction.check_lower(action)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            _UniffiFfiConverterTypeDriverPolicyAction.lower(action),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterTypeDriverPolicyDecision.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverPolicyHookError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driverpolicyhook_decide(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-    async def confirm(self, action: DriverPolicyAction,reason: str) -> bool:
-        """
-        Ask a person about a held action. Return false when nobody can answer.
-"""
-
-        _UniffiFfiConverterTypeDriverPolicyAction.check_lower(action)
-
-        _UniffiFfiConverterString.check_lower(reason)
-        _uniffi_lowered_args = (
-            self._uniffi_clone_handle(),
-            _UniffiFfiConverterTypeDriverPolicyAction.lower(action),
-            _UniffiFfiConverterString.lower(reason),
-        )
-        _uniffi_lift_return = _UniffiFfiConverterBoolean.lift
-        _uniffi_error_converter = _UniffiFfiConverterTypeDriverPolicyHookError
-        return await _uniffi_rust_call_async(
-            _UniffiLib.uniffi_cua_driver_sdk_fn_method_driverpolicyhook_confirm(*_uniffi_lowered_args),
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_i8,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_i8,
-            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_i8,
-            _uniffi_lift_return,
-            _uniffi_error_converter,
-        )
-
-
-
-
-# Put all the bits inside a class to keep the top-level namespace clean
-class _UniffiTraitImplDriverPolicyHookImpl:
-    # For each method, generate a callback function to pass to Rust
-
-    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK_METHOD0
-    def decide(
-            uniffi_handle,
-            action,
-            uniffi_future_callback,
-            uniffi_callback_data,
-            uniffi_out_dropped_callback,
-        ):
-        uniffi_obj = _UniffiFfiConverterTypeDriverPolicyHook._handle_map.get(uniffi_handle)
-        def make_call():
-            uniffi_args = (_UniffiFfiConverterTypeDriverPolicyAction.lift(action), )
-            uniffi_method = uniffi_obj.decide
-            return uniffi_method(*uniffi_args)
-        def handle_success(return_value):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultRustBuffer(
-                    _UniffiFfiConverterTypeDriverPolicyDecision.lower(return_value),
-                    _UniffiRustCallStatus.default()
-                )
-            )
-
-        def handle_error(status_code, rust_buffer):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultRustBuffer(
-                    _UniffiRustBuffer.default(),
-                    _UniffiRustCallStatus(status_code, rust_buffer),
-                )
-            )
-        _uniffi_trait_interface_call_async_with_error(
-            make_call,
-            uniffi_out_dropped_callback,
-            handle_success,
-            handle_error,
-            DriverPolicyHookError,
-            _UniffiFfiConverterTypeDriverPolicyHookError.lower,
-        )
-
-    @_UNIFFI_CALLBACK_INTERFACE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK_METHOD1
-    def confirm(
-            uniffi_handle,
-            action,
-            reason,
-            uniffi_future_callback,
-            uniffi_callback_data,
-            uniffi_out_dropped_callback,
-        ):
-        uniffi_obj = _UniffiFfiConverterTypeDriverPolicyHook._handle_map.get(uniffi_handle)
-        def make_call():
-            uniffi_args = (_UniffiFfiConverterTypeDriverPolicyAction.lift(action), _UniffiFfiConverterString.lift(reason), )
-            uniffi_method = uniffi_obj.confirm
-            return uniffi_method(*uniffi_args)
-        def handle_success(return_value):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultI8(
-                    _UniffiFfiConverterBoolean.lower(return_value),
-                    _UniffiRustCallStatus.default()
-                )
-            )
-
-        def handle_error(status_code, rust_buffer):
-            uniffi_future_callback(
-                uniffi_callback_data,
-                _UniffiForeignFutureResultI8(
-                    0,
-                    _UniffiRustCallStatus(status_code, rust_buffer),
-                )
-            )
-        _uniffi_trait_interface_call_async_with_error(
-            make_call,
-            uniffi_out_dropped_callback,
-            handle_success,
-            handle_error,
-            DriverPolicyHookError,
-            _UniffiFfiConverterTypeDriverPolicyHookError.lower,
-        )
-
-    @_UNIFFI_CALLBACK_INTERFACE_FREE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK
-    def _uniffi_free(uniffi_handle):
-        _UniffiFfiConverterTypeDriverPolicyHook._handle_map.remove(uniffi_handle)
-
-    @_UNIFFI_CALLBACK_INTERFACE_CLONE_CUA_DRIVER_SDK_DRIVER_POLICY_HOOK
-    def _uniffi_clone(uniffi_handle):
-        return _UniffiFfiConverterTypeDriverPolicyHook._handle_map.clone(uniffi_handle)
-
-    # Generate the FFI VTable.  This has a field for each callback interface method.
-    _uniffi_vtable = _UniffiVTableCallbackInterfaceCuaDriverSdkDriverPolicyHook(
-        _uniffi_free,
-        _uniffi_clone,
-        decide,
-        confirm,
-    )
-    # Send Rust a pointer to the VTable.  Note: this means we need to keep the struct alive forever,
-    # or else bad things will happen when Rust tries to access it.
-    _UniffiLib.uniffi_cua_driver_sdk_fn_init_callback_vtable_driverpolicyhook(ctypes.byref(_uniffi_vtable))
-
-class _UniffiFfiConverterTypeDriverPolicyHook:
-    _handle_map = _UniffiHandleMap()
-
-    @staticmethod
-    def lift(value: int):
-        if (value & 1) == 0:
-            # Rust-generated handle, construct a new class that uses the handle to implement the
-            # interface
-            return DriverPolicyHookImpl._uniffi_make_instance(value)
-        else:
-            # Python-generated handle, get the object from the handle map
-            return _UniffiFfiConverterTypeDriverPolicyHook._handle_map.remove(value)
-
-    @staticmethod
-    def check_lower(value: DriverPolicyHook):
-        if not isinstance(value, DriverPolicyHook):
-            raise TypeError("Expected DriverPolicyHook subclass, {} found".format(type(value).__name__))
-
-    @staticmethod
-    def lower(value: DriverPolicyHook):
-         if isinstance(value, DriverPolicyHookImpl):
-            # Rust-implementated object.  Clone the handle and return it
-            return value._uniffi_clone_handle()
-         else:
-            # Python-implementated object, generate a new vtable handle and return that.
-            return _UniffiFfiConverterTypeDriverPolicyHook._handle_map.insert(value)
-
-    @classmethod
-    def read(cls, buf: _UniffiRustBuffer):
-        ptr = buf.read_u64()
-        if ptr == 0:
-            raise InternalError("Raw handle value was null")
-        return cls.lift(ptr)
-
-    @classmethod
-    def write(cls, value: DriverPolicyHook, buf: _UniffiRustBuffer):
-        buf.write_u64(cls.lower(value))
-
-
 class DriverServiceTransport():
     """
     A host-bound named service, never a guest-selected URL or authority.
@@ -8628,12 +8702,12 @@ def request_mac_os_permissions() -> MacOsPermissionStatus:
 __all__ = [
     "InternalError",
     "DriverActivityKind",
+    "DriverPolicyDecision",
+    "DriverPolicyHookError",
     "ForeignDriverChannelError",
     "ActionCompletion",
     "DriverError",
     "DriverExecutionMode",
-    "DriverPolicyDecision",
-    "DriverPolicyHookError",
     "DriverServiceTransportError",
     "EmbeddedDriverError",
     "EmbeddedDriverHostState",
@@ -8673,6 +8747,8 @@ __all__ = [
     "open_mac_os_screen_recording_settings",
     "open_mcp_driver_channel",
     "request_mac_os_permissions",
+    "DriverPolicyHookImpl",
+    "DriverPolicyHook",
     "ForeignDriverEnvelopeChannelImpl",
     "ForeignDriverEnvelopeChannel",
     "CuaDriver",
@@ -8681,8 +8757,6 @@ __all__ = [
     "CuaDriverSessionProtocol",
     "DriverActivityObserverImpl",
     "DriverActivityObserver",
-    "DriverPolicyHookImpl",
-    "DriverPolicyHook",
     "DriverServiceTransportImpl",
     "DriverServiceTransport",
     "EmbeddedCuaDriverHost",

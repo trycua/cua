@@ -6,17 +6,22 @@ use cua_driver_core::os::{
     DesktopDetail, Display, Monitor, Pointer, PointerSource, RawCapture, RawDesktop, Refusal,
 };
 use cua_driver_core::{
-    accessibility::Frame, active_context::Frontmost, capture_filter::CaptureWindow, ActiveContext,
-    CaptureFilter,
+    accessibility::Frame,
+    active_context::Frontmost,
+    capture_filter::{CaptureWindow, InputSurface},
+    ActiveContext, CaptureFilter,
 };
 use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, RECT, TRUE},
+    Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR},
     UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowTextW, IsIconic,
-        IsWindowVisible,
+        EnumWindows, GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+        GWL_STYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_DISABLED, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT,
     },
 };
 
@@ -58,10 +63,10 @@ pub(crate) fn capture_display(
 ) -> Result<RawDesktop, Refusal> {
     let frame = display()?.frame(display_id)?;
     let (image, overlay) = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
-        let before = filter.map(visible_surfaces).transpose()?;
+        let before = filter.map(painted_surfaces).transpose()?;
         let mut image = crate::capture::screenshot_monitor(frame)?;
         if let (Some(filter), Some(before)) = (filter, before) {
-            let after = visible_surfaces(filter)?;
+            let after = painted_surfaces(filter)?;
             let extent = Frame::Pixels(
                 frame.origin.0,
                 frame.origin.1,
@@ -142,9 +147,62 @@ fn rectangle(handle: HWND) -> Result<Frame, Refusal> {
     ))
 }
 
+fn painted_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusal> {
+    let surfaces = visible_surfaces(filter)?.into_iter();
+    Ok(surfaces.map(|surface| surface.window).collect())
+}
+
+/// How one window treats the mouse, as far as another process can read it.
+#[derive(Clone, Copy, Debug, Default)]
+struct HitStyle {
+    style: u32,
+    extended: u32,
+    /// The attributes of a layered window, unless it paints its own pixels.
+    layer: Option<(u32, u8)>,
+    /// Cut to a shape.
+    region: bool,
+}
+
+impl HitStyle {
+    fn read(handle: HWND) -> Self {
+        // SAFETY: each call takes a window handle, which may be stale, and
+        // fills locals.
+        unsafe {
+            let mut alpha = 0;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+            let layer =
+                GetLayeredWindowAttributes(handle, None, Some(&mut alpha), Some(&mut flags));
+            let mut bounds = RECT::default();
+            Self {
+                style: GetWindowLongPtrW(handle, GWL_STYLE) as u32,
+                extended: GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32,
+                layer: layer.ok().map(|()| (flags.0, alpha)),
+                region: GetWindowRgnBox(handle, &mut bounds) != RGN_ERROR,
+            }
+        }
+    }
+
+    /// Whether the window surely takes every press in its rectangle. Presses
+    /// go through a transparent window, a disabled one, the invisible pixels
+    /// of a layered one, and the outside of a region.
+    fn absorbs(self) -> bool {
+        let solid = match self.layer {
+            _ if self.extended & WS_EX_LAYERED.0 == 0 => true,
+            Some((flags, alpha)) => flags == LWA_ALPHA.0 && alpha > 0,
+            None => false,
+        };
+        // No style at all means that it could not be read.
+        solid
+            && self.style != 0
+            && self.style & WS_DISABLED.0 == 0
+            && self.extended & WS_EX_TRANSPARENT.0 == 0
+            && !self.region
+    }
+}
+
 /// Include untitled and immersive surfaces as well as ordinary app windows.
 /// A packaged app and its system host share the same painted rectangle.
-fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusal> {
+pub(crate) fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<InputSurface>, Refusal> {
     unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> windows::core::BOOL {
         // SAFETY: EnumWindows is synchronous. Only this callback accesses the vector.
         unsafe { &mut *(data.0 as *mut Vec<u64>) }.push(window.0 as u64);
@@ -168,7 +226,10 @@ fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusa
     desktop.retain(visible);
     handles.retain(visible);
     let mut windows = Vec::new();
-    for id in crate::capture_order::front_to_back(&desktop, handles)? {
+    for (place, id) in crate::capture_order::front_to_back(&desktop, handles)?
+        .into_iter()
+        .enumerate()
+    {
         let handle = HWND(id as *mut _);
         if unsafe { IsIconic(handle) }.as_bool()
             || win32::windows::window_is_cloaked(handle) == Some(true)
@@ -185,8 +246,12 @@ fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusa
         }
         let owner = win32::window_owner_pid(id)
             .ok_or_else(|| CaptureFilter::unavailable("Cannot verify a window owner"))?;
+        // The shell's immersive windows live in bands of their own, and
+        // EnumWindows, whose order is documented, leaves them out.
+        let depth = desktop.contains(&id).then_some(place);
+        let absorbs = HitStyle::read(handle).absorbs();
         for pid in std::iter::once(owner).chain(win32::windows::hosted_app_pid(owner, id)) {
-            windows.push(CaptureWindow {
+            let window = CaptureWindow {
                 id,
                 pid: Some(pid),
                 bounds,
@@ -195,10 +260,57 @@ fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusa
                 } else {
                     identifiers(pid)
                 },
+            };
+            windows.push(InputSurface {
+                window,
+                depth,
+                absorbs,
             });
         }
     }
     Ok(windows)
+}
+
+#[test]
+fn only_a_window_that_takes_every_press_absorbs() {
+    let plain = HitStyle {
+        style: 0x10CF_0000,
+        ..Default::default()
+    };
+    let layered = |layer| HitStyle {
+        extended: WS_EX_LAYERED.0,
+        layer,
+        ..plain
+    };
+    assert!(plain.absorbs());
+    assert!(layered(Some((LWA_ALPHA.0, 200))).absorbs());
+    for through in [
+        HitStyle::default(),
+        layered(None),
+        layered(Some((LWA_ALPHA.0, 0))),
+        // A colour key cuts holes.
+        layered(Some((1, 255))),
+        layered(Some((LWA_ALPHA.0 | 1, 255))),
+        HitStyle {
+            extended: WS_EX_TRANSPARENT.0,
+            ..plain
+        },
+        HitStyle {
+            extended: WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0,
+            layer: Some((LWA_ALPHA.0, 255)),
+            ..plain
+        },
+        HitStyle {
+            style: plain.style | WS_DISABLED.0,
+            ..plain
+        },
+        HitStyle {
+            region: true,
+            ..plain
+        },
+    ] {
+        assert!(!through.absorbs(), "{through:?}");
+    }
 }
 
 #[test]

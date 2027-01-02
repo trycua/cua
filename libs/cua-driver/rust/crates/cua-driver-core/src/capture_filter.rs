@@ -52,6 +52,18 @@ pub struct CaptureWindow {
     pub bounds: Frame,
 }
 
+/// A visible surface as a recipient of desktop input. See
+/// [`crate::os::Os::visible_surfaces`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputSurface {
+    pub window: CaptureWindow,
+    /// Its place in the stack, 0 in front. `None` when the OS gives it none.
+    pub depth: Option<usize>,
+    /// It surely takes every press inside its bounds, so nothing behind it
+    /// can. False for anything that is, or may be, partly click-through.
+    pub absorbs: bool,
+}
+
 /// A complete visible-window inventory in Z-order, frontmost first.
 /// Keep entries for the same window (e.g. a host and its app) adjacent.
 pub type WindowsFrontToBack = [CaptureWindow];
@@ -197,7 +209,7 @@ impl CaptureFilter {
         }
         self.validate()?;
         let (width, height) = image.dimensions()?;
-        let [left, top, w, h] = checked(extent)?;
+        let [left, top, w, h] = bounds_of(extent)?;
         // Apply the scale directly so integral edges stay exact at native
         // resolution and on integer-scale displays.
         let (sx, sy) = (f64::from(width) / w, f64::from(height) / h);
@@ -213,7 +225,7 @@ impl CaptureFilter {
                 continue;
             }
             let allowed = !excluded && self.allows_window(window.id);
-            let [x, y, dx, dy] = checked(window.bounds)?;
+            let [x, y, dx, dy] = bounds_of(window.bounds)?;
             // Round out to hide every touched pixel. Round in to keep only
             // pixels wholly inside a requested surface.
             let edge = |p: f64, pixels: u32, start: bool| {
@@ -269,7 +281,8 @@ impl CaptureFilter {
     }
 }
 
-fn checked(frame: Frame) -> Result<[f64; 4], Refusal> {
+/// The sides of a visible surface, or a refusal when they name no area.
+pub(crate) fn bounds_of(frame: Frame) -> Result<[f64; 4], Refusal> {
     let [x, y, w, h] = frame.sides();
     if w <= 0. || h <= 0. || ![x, y, w, h, x + w, y + h].iter().all(|n| n.is_finite()) {
         return Err(CaptureFilter::unavailable(

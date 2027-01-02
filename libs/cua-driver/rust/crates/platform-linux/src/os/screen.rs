@@ -27,6 +27,21 @@ pub(crate) fn display() -> Result<Display, Refusal> {
     Ok(x11::display(!wayland::is_wayland())?)
 }
 
+/// Wayland tells no client where the windows of others are, or which one is
+/// in front.
+pub(crate) fn visible_surfaces(
+    filter: &cua_driver_core::CaptureFilter,
+) -> Result<Vec<cua_driver_core::capture_filter::InputSurface>, Refusal> {
+    let unavailable = |why: String| cua_driver_core::CaptureFilter::unavailable(why);
+    if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+        return Err(unavailable(
+            "This Wayland compositor has no complete inventory of visible windows".into(),
+        ));
+    }
+    crate::x11::visibility::input_surfaces(filter)
+        .map_err(|error| unavailable(format!("Cannot list the X11 windows: {error}")))
+}
+
 pub(crate) fn capture_display(
     display_id: Option<&str>,
     filter: Option<&cua_driver_core::CaptureFilter>,

@@ -14,6 +14,15 @@ pub struct WindowFilter {
     pub on_screen_only: bool,
 }
 
+/// The pid no longer names the process the call was about, or never said which
+/// one that was.
+pub(crate) fn unproven_process() -> ToolResult {
+    crate::wire::protected_refusal(
+        "protected_resource_scope_stale",
+        "the process identity cannot be proven at the termination boundary",
+    )
+}
+
 pub(crate) async fn kill<B: Os>(
     os: &B,
     pid: u32,
@@ -22,10 +31,7 @@ pub(crate) async fn kill<B: Os>(
     if let Some(expected) = expected {
         let current = os.processes(pid.into()).await;
         if expected.start_time.is_none() || !current.is_some_and(|p| expected.matches(&p)) {
-            return Err(crate::wire::protected_refusal(
-                "protected_resource_scope_stale",
-                "the process identity changed at the termination boundary",
-            ));
+            return Err(unproven_process());
         }
     }
     let native = os.clone();

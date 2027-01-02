@@ -380,6 +380,9 @@ mod tests {
             "permission_denied",
             "bounded_resource_outside_manifest",
             "browser_origin_outside_scope",
+            "denied_by_host",
+            "confirmation_required",
+            "excluded_app_blocked",
         ] {
             let refusal = session::refusal(code);
             assert!(is_forbidden(&refusal), "{code}");

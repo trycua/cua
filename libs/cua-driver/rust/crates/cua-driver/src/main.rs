@@ -267,6 +267,15 @@ fn dispatch() -> i32 {
 }
 
 fn run_serve(options: cli::ServeOptions) -> i32 {
+    let embedded = cua_driver_core::embedded_mode();
+    // First of all: the host can only be told from a process that adopts this
+    // one, or takes its pid, while it still runs.
+    if embedded {
+        if let Err(error) = cua_driver_core::host_process::pin_embedding_host() {
+            eprintln!("cua-driver: {error}");
+            return 1;
+        }
+    }
     let socket = options
         .socket
         .clone()
@@ -290,9 +299,9 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
     // The daemon performs clicks and AX presses, so it owns the agent-cursor
     // overlay; the MCP proxy never renders.
     let cursor = options.cursor.config();
-    let embedded = cua_driver_core::embedded_mode();
     // Only the process that embeds this daemon can attach to it.
-    let policy_host = (embedded || policy.require_hook).then(|| Bridge::new(policy.require_hook));
+    let required = policy.require_hook || options.require_hook;
+    let policy_host = (embedded || required).then(|| Bridge::new(required));
     let driver = match build_driver(cursor.clone(), embedded, policy_host.clone()) {
         Ok(driver) => driver,
         Err(error) => {

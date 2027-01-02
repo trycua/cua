@@ -220,6 +220,7 @@ Set `CUA_DRIVER_POLICY_FILE` on the process that owns the runtime (`serve`, or
 desktop: false                    # input addressed to a whole display
 foreground: false                 # raising windows, and the real pointer
 existing_browser_profiles: false  # attaching to the user's own browser
+automation_prompts: false         # scripts that make macOS ask for Automation
 disabled_tools: [kill_app]        # single primitives
 require_hook: false               # refuse actions until an embedding host answers
 excluded_apps:                    # blacked out in captures, and no input

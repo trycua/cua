@@ -283,6 +283,19 @@ impl BrowserCommand {
     }
 }
 impl BrowserEngine {
+    /// The process and window of the target a tab command names, if its
+    /// session has bound it.
+    pub(crate) fn bound_to(
+        &self,
+        BrowserCommand(caller, action): &BrowserCommand,
+    ) -> Option<(u32, u64)> {
+        let Action::Cdp { target, .. } = action else {
+            return None;
+        };
+        let window = self.window(&caller.session, target).ok()?;
+        Some((window.pid.try_into().ok()?, window.window_id))
+    }
+
     pub(crate) async fn run(
         &self,
         BrowserCommand(caller, action): BrowserCommand,

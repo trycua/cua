@@ -65,7 +65,7 @@ Every key is optional:
 | `foreground` | `true` | Input that activates a window or moves the real pointer |
 | `existing_browser_profiles` | `true` | Attaching to a browser that runs your own profile |
 | `security_prompts` | `false` | Input that can agree to a system security prompt. Only for a disposable machine |
-| `automation_prompts` | `true`, or `false` inside another app | Scripting another Mac app when macOS would first ask you for Automation access. Without it the action is refused as `automation_consent_required` |
+| `automation_prompts` | `true`, or `false` inside another app | Scripting another Mac app when macOS would first ask you for Automation access. Without it the action is refused with `permission_denied` (reason `automation_consent_required`) |
 | `disabled_tools` | none | Single [primitives](#names-for-disabled_tools) to turn off |
 | `excluded_apps` | none | Apps that agents can't see or control |
 | `require_hook` | `false` | Refuse every action until an embedding application answers for it |

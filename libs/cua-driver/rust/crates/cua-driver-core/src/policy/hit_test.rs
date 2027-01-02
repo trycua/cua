@@ -16,26 +16,23 @@ use std::sync::Arc;
 
 type Point = (f64, f64);
 
-/// Two spans of a leg this close together leave no pixel between them.
-const SEAM: f64 = 1e-9;
+/// A half-open rectangle by its edges: left, top, right, bottom.
+type Edges = [f64; 4];
 
 fn blocked(message: &'static str) -> Refusal {
     Refusal::new(RefusalCode::ExcludedAppBlocked, message).reason("app_excluded")
 }
 
-/// The stretch of a leg inside a rectangle, as fractions of the leg. The left
-/// and top edges belong to the rectangle, the right and bottom ones do not.
-/// A single point is a leg of no length.
-fn clip((from, to): (Point, Point), [left, top, width, height]: [f64; 4]) -> Option<(f64, f64)> {
+/// Whether some of the leg is inside the rectangle. The left and top edges
+/// belong to it, the right and bottom ones do not. A single point is a leg of
+/// no length.
+fn crosses((from, to): (Point, Point), [left, top, right, bottom]: Edges) -> bool {
     let (mut enter, mut leave) = (0f64, 1f64);
-    for (at, end, low, high) in [
-        (from.0, to.0, left, left + width),
-        (from.1, to.1, top, top + height),
-    ] {
+    for (at, end, low, high) in [(from.0, to.0, left, right), (from.1, to.1, top, bottom)] {
         let (by, last) = (end - at, high.next_down());
         if by == 0. {
             if !(low..=last).contains(&at) {
-                return None;
+                return false;
             }
         } else {
             let (a, b) = ((low - at) / by, (last - at) / by);
@@ -43,26 +40,35 @@ fn clip((from, to): (Point, Point), [left, top, width, height]: [f64; 4]) -> Opt
             leave = leave.min(a.max(b));
         }
     }
-    (enter <= leave).then_some((enter, leave))
+    enter <= leave
 }
 
-/// Whether some of the leg reaches `frame` past everything in front of it.
-fn exposed(leg: (Point, Point), frame: [f64; 4], in_front: &[[f64; 4]]) -> bool {
-    let Some((mut at, end)) = clip(leg, frame) else {
-        return false;
-    };
-    let mut spans: Vec<_> = in_front.iter().filter_map(|f| clip(leg, *f)).collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut covered = false;
-    for (start, stop) in spans {
-        if start > at + SEAM {
-            break;
-        }
-        if stop >= at {
-            (at, covered) = (stop, true);
-        }
+/// What of `frame` shows past everything in front of it. It cuts along the
+/// windows' own edges, so no rounding along a leg can close a gap.
+fn showing(frame: Edges, in_front: &[Edges]) -> Vec<Edges> {
+    let mut pieces = vec![frame];
+    for &[l, t, r, b] in in_front {
+        pieces = pieces
+            .into_iter()
+            .flat_map(|piece| {
+                let [left, top, right, bottom] = piece;
+                if l >= right || r <= left || t >= bottom || b <= top {
+                    return vec![piece];
+                }
+                let (high, low) = (top.max(t), bottom.min(b));
+                [
+                    [left, top, right, high],
+                    [left, low, right, bottom],
+                    [left, high, l, low],
+                    [r, high, right, low],
+                ]
+                .into_iter()
+                .filter(|[left, top, right, bottom]| left < right && top < bottom)
+                .collect()
+            })
+            .collect();
     }
-    !covered || at < end
+    pieces
 }
 
 /// Where a path can land. A backend may send whole pixels, so a fraction
@@ -89,7 +95,18 @@ fn reaches_refused(
     path: &[Point],
     allows: impl Fn(&InputSurface) -> bool,
 ) -> Result<bool, Refusal> {
-    let sides = |surface: &InputSurface| bounds_of(surface.window.bounds);
+    // Two far-apart finite points can be further apart than a number holds.
+    let unmeasurable = |ends: &[Point]| {
+        let (from, to) = (ends[0], ends[1]);
+        !(to.0 - from.0).is_finite() || !(to.1 - from.1).is_finite()
+    };
+    if path.windows(2).any(unmeasurable) {
+        return Err(blocked("This drag cannot be measured. Nothing was sent."));
+    }
+    let edges = |surface: &InputSurface| {
+        bounds_of(surface.window.bounds)
+            .map(|[left, top, width, height]| [left, top, left + width, top + height])
+    };
     // The driver's own overlay lets everything through.
     let others = || surfaces.iter().filter(|s| s.window.pid != Some(own));
     let paths = landings(path);
@@ -102,8 +119,8 @@ fn reaches_refused(
         })
         .collect();
     for surface in others() {
-        let frame = sides(surface)?;
-        if !legs.iter().any(|leg| clip(*leg, frame).is_some()) || allows(surface) {
+        let frame = edges(surface)?;
+        if !legs.iter().any(|leg| crosses(*leg, frame)) || allows(surface) {
             continue;
         }
         let in_front = others()
@@ -111,9 +128,13 @@ fn reaches_refused(
                 let place = other.depth.zip(surface.depth);
                 other.absorbs && place.is_some_and(|(other, this)| other < this)
             })
-            .map(sides)
+            .map(edges)
             .collect::<Result<Vec<_>, _>>()?;
-        if legs.iter().any(|leg| exposed(*leg, frame, &in_front)) {
+        let pieces = showing(frame, &in_front);
+        if pieces
+            .iter()
+            .any(|piece| legs.iter().any(|leg| crosses(*leg, *piece)))
+        {
             return Ok(true);
         }
     }
@@ -290,6 +311,25 @@ mod tests {
         // Half of the vault still shows, if only for the last pixel.
         assert!(reached(&[left.clone(), vault()], &across));
         assert!(reached(&[left, vault()], &[(0., 120.), (125., 120.)]));
+    }
+
+    #[test]
+    fn a_drag_too_long_to_measure_is_refused() {
+        let surfaces = [surface(VAULT, [100., 0., 500., 300.], Some(0))];
+        let path = [(-1e308, 120.), (1e308, 120.)];
+        let refusal = reaches_refused(&surfaces, OWN, &path, |_| false).unwrap_err();
+        assert!(refusal.is(RefusalCode::ExcludedAppBlocked));
+    }
+
+    /// The front window only starts where the vault ends, however small that
+    /// distance is next to the length of the drag.
+    #[test]
+    fn a_huge_drag_does_not_blur_the_vault_into_its_neighbour() {
+        let surfaces = [
+            surface(2, [600., 0., 100., 300.], Some(0)),
+            surface(VAULT, [100., 0., 500., 300.], Some(1)),
+        ];
+        assert!(reached(&surfaces, &[(-1e12, 120.), (1e12 + 600., 120.)]));
     }
 
     #[test]

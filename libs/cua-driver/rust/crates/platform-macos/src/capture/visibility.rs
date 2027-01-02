@@ -32,38 +32,19 @@ pub(crate) fn input_surfaces(policy: &CaptureFilter) -> Result<Vec<InputSurface>
     if visible.is_empty() {
         return Err(CaptureFilter::unavailable("WindowServer lists no windows"));
     }
-    Ok(receivers(visible, policy, |x, y, below| {
-        crate::input::skylight::window_at_point_below(x, y, below)
-    }))
+    Ok(receivers(visible, policy))
 }
 
-/// `hit` is the WindowServer's own hit test: the first window under a point
-/// and behind another that takes the mouse there.
-fn receivers(
-    visible: Vec<WindowDescription>,
-    policy: &CaptureFilter,
-    hit: impl Fn(f64, f64, u32) -> Option<u32>,
-) -> Vec<InputSurface> {
-    let mut above = 0;
-    let absorbing: Vec<_> = visible
-        .iter()
-        .filter_map(|window| {
-            let in_front = std::mem::replace(&mut above, window.window_id);
-            // A panel or menu may let clicks through in places, and so may a
-            // translucent window. An ordinary opaque one does as a whole, if
-            // its app says so, which only the hit test tells.
-            let plain = window.layer == 0 && window.alpha >= 1.;
-            let b = &window.bounds;
-            let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
-            (plain && hit(x, y, in_front) == Some(window.window_id)).then_some(window.window_id)
-        })
-        .collect();
+/// No window absorbs. The WindowServer inventory doesn't say whether a window
+/// is opaque across its bounds: a frameless panel with clear corners reports
+/// alpha 1, and a hit test at one point says nothing about the others.
+fn receivers(visible: Vec<WindowDescription>, policy: &CaptureFilter) -> Vec<InputSurface> {
     front_to_back(visible, policy)
         .into_iter()
         .enumerate()
         .map(|(place, window)| InputSurface {
             depth: Some(place),
-            absorbs: absorbing.iter().any(|id| u64::from(*id) == window.id),
+            absorbs: false,
             window,
         })
         .collect()

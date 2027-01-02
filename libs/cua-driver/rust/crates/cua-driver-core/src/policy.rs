@@ -58,8 +58,9 @@ pub struct HostPolicy {
     /// disposable machine.
     pub security_prompts: bool,
     /// Scripting another app on macOS when the system would first ask the
-    /// user for Automation consent. Without it such a call is refused as
-    /// `automation_consent_required`, and no prompt shows. Unset, it follows
+    /// user for Automation consent. Without it such a call is refused with
+    /// `permission_denied` (reason `automation_consent_required`), and no
+    /// prompt shows. Unset, it follows
     /// who owns the permission prompts: no for an app that embeds the driver,
     /// yes for a standalone one. See [`Self::allows_automation_prompts`].
     pub automation_prompts: Option<bool>,

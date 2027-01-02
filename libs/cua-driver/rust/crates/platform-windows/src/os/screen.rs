@@ -15,7 +15,7 @@ use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualChec
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, RECT, TRUE},
+    Foundation::{GetLastError, SetLastError, ERROR_SUCCESS, HWND, LPARAM, RECT, TRUE},
     Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR},
     UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
@@ -173,9 +173,19 @@ impl HitStyle {
             let layer =
                 GetLayeredWindowAttributes(handle, None, Some(&mut alpha), Some(&mut flags));
             let mut bounds = RECT::default();
+            // Zero is a valid extended style, so only the last error tells
+            // that a stale handle could not be read.
+            SetLastError(ERROR_SUCCESS);
+            let extended = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+            let unread = extended == 0 && GetLastError() != ERROR_SUCCESS;
             Self {
-                style: GetWindowLongPtrW(handle, GWL_STYLE) as u32,
-                extended: GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32,
+                // No style marks the whole reading as failed.
+                style: if unread {
+                    0
+                } else {
+                    GetWindowLongPtrW(handle, GWL_STYLE) as u32
+                },
+                extended,
                 layer: layer.ok().map(|()| (flags.0, alpha)),
                 region: GetWindowRgnBox(handle, &mut bounds) != RGN_ERROR,
             }

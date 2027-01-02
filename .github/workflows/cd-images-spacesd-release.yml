@@ -170,7 +170,8 @@ jobs:
     needs: [resolve, linux, omarchy, windows, bench]
     # Also after a failed or skipped build: whatever did reach the version is
     # pinned, and the PR lists the rest as pending.
-    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    # The pins PR is main's: a run from another branch only builds.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

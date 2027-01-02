@@ -34,7 +34,7 @@ jobs:
   dispatch:
     name: Notify trycua/cloud
     runs-on: ubuntu-latest
-    if: github.repository == 'trycua/cua'  # public repo only: needs its release secrets
+    if: github.repository == 'trycua/cua' && github.ref == 'refs/heads/main'  # public repo only: needs its release secrets
     timeout-minutes: 5
     steps:
       - name: Mint GitHub App token

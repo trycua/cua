@@ -49,7 +49,7 @@ env:
 jobs:
   release-please:
     runs-on: ubuntu-latest
-    if: github.repository == 'trycua/cua'  # public repo only: needs its release secrets / AWS OIDC trust
+    if: github.repository == 'trycua/cua' && github.ref == 'refs/heads/main'  # public repo only: needs its release secrets / AWS OIDC trust
     steps:
       - name: Generate release GitHub App token
         id: app-token
@@ -659,6 +659,7 @@ jobs:
     timeout-minutes: 10
     if: >-
       !cancelled() && github.repository == 'trycua/cua' &&
+      github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' ||
        (inputs.component == 'automatic' && inputs.bump == 'automatic'))
     steps:

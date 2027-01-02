@@ -31,7 +31,12 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
     windows.retain(|window| window.is_on_screen || !scope.on_screen_only);
     windows.retain(|window| (scope.wanted)(window.pid.unwrap_or(0), &window.app_name));
     if wayland::is_wayland() {
+        // Keep the cache in compositor-layout coordinates for input
+        // fallbacks; only the returned geometry is rebased.
         wayland::remember_observed_window_origins(&windows);
+        wayland::rebase_windows_to_desktop_frame(&mut windows).map_err(|error| {
+            Refusal::failed(format!("Could not read the desktop frame: {error:#}"))
+        })?;
     }
     Ok(WindowInventory {
         windows: windows.iter().map(Into::into).collect(),
@@ -80,5 +85,96 @@ mod tests {
             let mut child = test_env::child(test, dir.path());
             test_env::assert_passes(child.envs(session.iter().copied()).env(SAID, said));
         }
+    }
+
+    #[test]
+    fn wayland_list_rebases_bounds_into_desktop_frame_and_keeps_layout_origin_cache() {
+        use crate::wayland::{
+            fake_pointer::{serve, OutputSpec},
+            niri::test_support as niri,
+        };
+        use cua_driver_core::{accessibility::Frame, os::WindowScope};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+            path::Path,
+            sync::{Arc, Mutex},
+        };
+
+        const CASE: &str = "CUA_TEST_LIST_WINDOWS_REBASE";
+        if std::env::var_os(CASE).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("niri.sock");
+            let test =
+                "os::windows::tests::wayland_list_rebases_bounds_into_desktop_frame_and_keeps_layout_origin_cache";
+            let mut child = test_env::child(test, dir.path());
+            child
+                .env("WAYLAND_DISPLAY", "wayland-7")
+                .env("NIRI_SOCKET", &socket)
+                .env("DISPLAY", ":4242")
+                .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+                .env(ENABLE_WAYLAND_ENV, "1")
+                .env(CASE, "1");
+            test_env::assert_passes(&mut child);
+            return;
+        }
+
+        let runtime = Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap()).to_path_buf();
+        let display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
+        std::thread::spawn(move || {
+            for stream in display.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let output = OutputSpec {
+                        name: "DP-2",
+                        transform: 0,
+                        modes: vec![(1, 2560, 1440)],
+                    };
+                    let _ = serve(stream, vec![output], Vec::new());
+                });
+            }
+        });
+
+        let pid = std::process::id();
+        let mut window = niri::floating(7, 1, (100.0, 60.0), (300, 200));
+        window["pid"] = json!(pid);
+        let fake = Arc::new(Mutex::new(niri::Fake {
+            windows: vec![window],
+            workspaces: vec![niri::workspace(1, "DP-2", true, Some(7))],
+            outputs: vec![niri::output(
+                "DP-2",
+                1920,
+                -730,
+                (2560, 1440),
+                1.0,
+                "Normal",
+            )],
+            ..Default::default()
+        }));
+        let ipc = UnixListener::bind(runtime.join("niri.sock")).unwrap();
+        std::thread::spawn(move || {
+            for stream in ipc.incoming().flatten() {
+                let fake = fake.clone();
+                std::thread::spawn(move || {
+                    for request in BufReader::new(&stream).lines().map_while(Result::ok) {
+                        let reply = fake.lock().unwrap().reply(&request);
+                        writeln!(&stream, "{reply}").unwrap();
+                    }
+                });
+            }
+        });
+
+        let wanted = |_: u32, _: &str| true;
+        let inventory = super::list(WindowScope {
+            pid: Some(pid),
+            on_screen_only: false,
+            wanted: &wanted,
+        })
+        .unwrap();
+        assert_eq!(inventory.windows.len(), 1);
+        assert_eq!(inventory.windows[0].frame, Frame::Pixels(100, 60, 300, 200));
+        assert_eq!(
+            crate::wayland::observed_window_origin(pid),
+            Some((2020, -670))
+        );
     }
 }

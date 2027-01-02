@@ -41,6 +41,27 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
     }
 }
 
+/// Like [`window_local_to_output`], plus the same point translated into the
+/// compositor's desktop frame (`get_desktop_state` space). When the active
+/// compositor implements `aim_with_frame`, both points come from one snapshot.
+pub(crate) fn window_local_to_output_with_frame(
+    window_id: u64,
+    x: i32,
+    y: i32,
+) -> anyhow::Result<(AimedPoint, (i32, i32))> {
+    if let Some(owner) = owner() {
+        match owner.aim_with_frame(window_id, (x, y)) {
+            Outcome::Done(points) => return Ok(points),
+            Outcome::Refused(error) => return Err(error),
+            Outcome::NotApplicable => {}
+        }
+    }
+    let aimed = window_local_to_output(window_id, x, y)?;
+    let (sx, sy) = aimed.point;
+    let frame_point = super::layout::desktop_frame_point(sx, sy).unwrap_or((sx, sy));
+    Ok((aimed, frame_point))
+}
+
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.

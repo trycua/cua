@@ -236,6 +236,12 @@ pub(super) trait WaylandCompositor: Sync {
         Outcome::NotApplicable
     }
 
+    /// Layout point and desktop-frame point of window-local `(x, y)` from one
+    /// compositor snapshot when the adapter exposes both.
+    fn aim_with_frame(&self, _id: u64, _local: (i32, i32)) -> Outcome<(AimedPoint, (i32, i32))> {
+        Outcome::NotApplicable
+    }
+
     /// Whether [`Self::raise_for_pointer`] or the pointer gate focuses the
     /// window a pointer action addresses, so that its id never enters the
     /// generic foreign-toplevel match.

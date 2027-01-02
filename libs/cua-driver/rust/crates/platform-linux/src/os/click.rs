@@ -41,7 +41,7 @@ use crate::{
     wayland::{
         agent_seat::{Action, DeliveryRoute},
         click_focused, inject_click, is_inject_mode, is_wayland, seat_input,
-        window_local_to_output, AimedPoint,
+        window_local_to_output_with_frame, AimedPoint,
     },
 };
 use anyhow::Result;
@@ -122,8 +122,12 @@ pub(crate) struct Aim {
     xid: u64,
     press: Press,
     seat: Option<DeliveryRoute>,
-    /// Where the press goes, on the screen. `None` when nobody can say.
+    /// Where the press goes, in compositor-layout or X11 screen coordinates.
+    /// Used for the drawn cursor and AT-SPI hit-testing. `None` when nobody can say.
     screen: Option<(f64, f64)>,
+    /// Where the press lands in the reported desktop frame (`get_desktop_state`
+    /// coordinates). Equal to `screen` on X11 and zero-origin layouts.
+    reported_screen: Option<(f64, f64)>,
     target: Target,
     /// Native Wayland: the point its own pointer presses.
     output: Option<AimedPoint>,
@@ -164,9 +168,11 @@ impl Aim {
     /// The pixel a pixel click was aimed at, beside its answer.
     fn located(&self, sent: Result<DeliveryOutcome, Refusal>) -> Result<DeliveryOutcome, Refusal> {
         match self.target {
-            Target::Pixel { local: (x, y), .. } => {
-                at_pixel(sent, (x as i32, y as i32), self.screen.map(rounded))
-            }
+            Target::Pixel { local: (x, y), .. } => at_pixel(
+                sent,
+                (x as i32, y as i32),
+                self.reported_screen.map(rounded),
+            ),
             Target::Element { .. } => sent,
         }
     }
@@ -275,6 +281,7 @@ impl Native {
                 press,
                 seat,
                 screen,
+                reported_screen: screen,
                 target: Target::Element {
                     token: Box::new(token),
                     way,
@@ -315,19 +322,23 @@ impl Native {
             let scale = screenshot_scale(&self.state, call, pid, Some(xid))?;
             (point.0 * scale, point.1 * scale)
         };
-        let (screen, output) = if is_wayland() {
+        let (screen, reported_screen, output) = if is_wayland() {
             let (x, y) = rounded(local);
-            let output = window_local_to_output(xid, x, y).map_err(input_refusal)?;
+            let (output, frame_point) =
+                worked(spawn_blocking(move || window_local_to_output_with_frame(xid, x, y)).await)?;
             let screen = (f64::from(output.point.0), f64::from(output.point.1));
-            (Some(screen), Some(output))
+            let reported = (f64::from(frame_point.0), f64::from(frame_point.1));
+            (Some(screen), Some(reported), Some(output))
         } else {
-            (screen_point(xid, local).await, None)
+            let screen = screen_point(xid, local).await;
+            (screen, screen, None)
         };
         Ok(Aim {
             xid,
             press,
             seat,
             screen,
+            reported_screen,
             target: Target::Pixel {
                 local,
                 accessible_only,
@@ -399,8 +410,15 @@ impl Native {
             return Ok(Attempt::Fallback);
         }
         reach::admit_wayland_focus(delivery, true)?;
-        let (local, output) = wayland::place(pid, xid, (**token).clone(), delivery).await?;
+        let (local, output, frame_point) =
+            wayland::place(pid, xid, (**token).clone(), delivery).await?;
         act.aim.output = output;
+        if let Some(output) = output {
+            act.aim.screen = Some((f64::from(output.point.0), f64::from(output.point.1)));
+        }
+        if let Some(frame_point) = frame_point {
+            act.aim.reported_screen = Some((f64::from(frame_point.0), f64::from(frame_point.1)));
+        }
         act.aim.target = Target::Pixel {
             local,
             accessible_only: false,
@@ -575,4 +593,37 @@ fn an_accessibility_action_only_replaces_a_plain_left_click() {
         assert!(!plain(button, count, &[]));
     }
     assert!(!plain(1, 1, &["ctrl"]));
+}
+
+#[cfg(test)]
+#[test]
+fn aim_located_reports_desktop_frame_screen_point() {
+    let aim = Aim {
+        xid: 7,
+        press: Press {
+            button: 1,
+            count: 1,
+            modifiers: Vec::new(),
+        },
+        seat: None,
+        screen: Some((2030.0, -650.0)),
+        reported_screen: Some((110.0, 80.0)),
+        target: Target::Pixel {
+            local: (10.0, 20.0),
+            accessible_only: false,
+        },
+        output: None,
+    };
+    let ok = aim
+        .located(Ok(in_front(ActionTransport::LinuxLibei)))
+        .unwrap();
+    assert_eq!(ok.screen, Some((110.0, 80.0)));
+
+    let err = aim
+        .located(Err(Refusal::background("blocked")))
+        .unwrap_err();
+    let fault = err.fault().unwrap();
+    let at = fault.at.expect("pixel point attached to refusal");
+    assert_eq!(at.window, (10, 20));
+    assert_eq!(at.screen, Some((110, 80)));
 }

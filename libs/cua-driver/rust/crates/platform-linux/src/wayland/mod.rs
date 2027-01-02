@@ -98,14 +98,17 @@ pub use keyboard_route::{
     hotkey_focused, press_key_focused, type_text_focused, type_text_focused_paced,
 };
 pub use layout::DesktopInputSpace;
-pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
+pub(crate) use layout::{
+    desktop_layout, ipc_layout, rebase_windows_to_desktop_frame, screen_report,
+};
 #[cfg(test)]
 pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
 pub(crate) use pointer::{click_focused, element_pointer_gap, PointerButton};
 pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
 pub(crate) use windows::{
-    focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
+    focused_pid, list_windows_checked_with_note, window_for_recording,
+    window_local_to_output_with_frame, window_pid,
 };
 pub use windows::{
     list_windows_checked, list_windows_dispatch, window_geometry, window_local_to_output,

@@ -391,7 +391,6 @@ pub(crate) fn inject_click(target: u64, at: (i32, i32), count: usize, button: &s
 /// rather than an occluder. Used to enforce the macOS-aligned rule that a
 /// `background` actuation never raises: when this is false the injection bails
 /// and the tool returns `background_unavailable` (escalate to foreground).
-/// The foreground SendInput drag uses the same check before its button-down.
 pub(crate) unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> bool {
     let top = WindowFromPoint(POINT { x: sx, y: sy });
     if top.0.is_null() {

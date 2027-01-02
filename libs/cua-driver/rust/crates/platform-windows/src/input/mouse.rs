@@ -7,7 +7,7 @@
 //! (via ChildWindowFromPointEx), so the message never reaches the top-level
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
-use super::inject::{target_visible_at_point, NoActivateGuard};
+use super::inject::{point_in_window_bounds, NoActivateGuard};
 use super::refuse_uipi;
 use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
@@ -978,22 +978,58 @@ fn probe_click_point(
     front: &Fronted,
     (x, y): (i32, i32),
 ) -> (crate::foreground_hit::ClickHitDecision, HWND) {
+    let root = root_at_point(x, y);
+    (probe_surface(front.hwnd, front.target.pid, root), root)
+}
+
+/// Refuse screen points that the window does not hold and no popup, menu or
+/// dialog of its own shows, before it comes forward. What covers a point inside
+/// is known only after that, and so is where a minimized window will be.
+pub(crate) fn refuse_outside(hwnd: u64, points: &[(i32, i32)]) -> Result<(), Refusal> {
+    let target = HWND(hwnd as *mut _);
+    let root = root_of(target).0 as u64;
+    let owner = crate::win32::window_owner_pid;
+    let (Some(pid), Some(root_pid)) = (owner(hwnd), owner(root)) else {
+        return Ok(());
+    };
+    if super::window_is_iconic(root) {
+        return Ok(());
+    }
+    for &at in points {
+        let holds = |window: u64| point_in_window_bounds(window, at.0, at.1);
+        let own = |window: u64| {
+            use crate::foreground_hit::ClickHitDecision::Allow;
+            holds(window) && probe_surface(target, pid, HWND(window as *mut _)) == Allow
+        };
+        if !holds(root) && !crate::win32::visible_windows(root_pid).into_iter().any(own) {
+            return Err(crate::foreground_hit::outside_point_refusal(pid, hwnd, at));
+        }
+    }
+    Ok(())
+}
+
+/// Whether input that lands on the top-level window `hit_root_hwnd` reaches
+/// the target.
+fn probe_surface(
+    target: HWND,
+    target_pid: u32,
+    hit_root_hwnd: HWND,
+) -> crate::foreground_hit::ClickHitDecision {
     use crate::foreground_hit::{
         decide_click_hit, is_desktop_worker_class, ClickTarget, MenuOwner, PointHit,
         WIN32_MENU_CLASS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, IsWindowVisible};
 
-    let target_hwnd = front.hwnd.0 as u64;
+    let target_hwnd = target.0 as u64;
     let target_live_pid = crate::win32::window_owner_pid(target_hwnd);
-    let target_root_hwnd = root_of(front.hwnd);
+    let target_root_hwnd = root_of(target);
     let target_root = target_root_hwnd.0 as u64;
     let target_root_pid = if target_root == target_hwnd {
         target_live_pid
     } else {
         crate::win32::window_owner_pid(target_root)
     };
-    let hit_root_hwnd = root_at_point(x, y);
     let hit_root = hit_root_hwnd.0 as u64;
     let (hit_pid, hit_visible) = if hit_root == 0 {
         (None, false)
@@ -1035,10 +1071,10 @@ fn probe_click_point(
         None
     };
 
-    let decision = decide_click_hit(
+    decide_click_hit(
         ClickTarget {
             root: target_root,
-            pid: front.target.pid,
+            pid: target_pid,
             is_shell_window,
         },
         target_live_pid,
@@ -1056,8 +1092,7 @@ fn probe_click_point(
             let pid = crate::win32::window_owner_pid(owner)?;
             Some((owner, pid))
         },
-    );
-    (decision, hit_root_hwnd)
+    )
 }
 
 fn click_hit_result(
@@ -1069,6 +1104,13 @@ fn click_hit_result(
         crate::foreground_hit::ClickHitDecision::Allow => Ok(()),
         crate::foreground_hit::ClickHitDecision::TargetUnavailable => {
             Err(foreground_refused(front.hwnd, "the window closed").into())
+        }
+        // Another window there covers nothing of a target that isn't there.
+        crate::foreground_hit::ClickHitDecision::Occluded { .. }
+            if !point_in_window_bounds(root_of(front.hwnd).0 as u64, at.0, at.1) =>
+        {
+            let (pid, hwnd) = (front.target.pid, front.hwnd.0 as u64);
+            Err(crate::foreground_hit::outside_point_refusal(pid, hwnd, at).into())
         }
         crate::foreground_hit::ClickHitDecision::Occluded { cover } => {
             let label = (cover != 0).then(|| window_label(HWND(cover as *mut _)));
@@ -1269,26 +1311,36 @@ fn drag_along(path: &DragPath, drag: &Drag) -> Result<()> {
 /// Activation reorders windows synchronously in the common case.
 const DRAG_START_HIT_TEST_TIMEOUT: Duration = Duration::from_millis(150);
 
-/// A drag in the window that is in front. The press goes to whichever window
-/// owns the start point, so another one there refuses it.
+/// A drag in the window that is in front. The press and the drop go to
+/// whichever window owns their points, so another one there refuses them. Only
+/// a drag that moves or resizes the window itself may end outside it.
 pub(crate) fn drag(front: &Fronted, path: &DragPath, drag: &Drag) -> Result<()> {
-    let (x, y) = whole(path.at(0.0));
-    let step = Duration::from_millis(15);
-    let uncovered = || unsafe { target_visible_at_point(front.hwnd, x, y) }.then_some(());
-    desktop()
-        .await_fact(
-            Instant::now() + DRAG_START_HIT_TEST_TIMEOUT,
-            step,
-            step,
-            uncovered,
-        )
-        .ok_or_else(|| {
-            let cover = root_of(unsafe { WindowFromPoint(POINT { x, y }) });
-            let detail = format!("{} covers the start of the drag", window_label(cover));
-            Refusal::new(RefusalCode::TargetOccluded, detail)
-                .target(front.target.pid, front.hwnd.0 as u64)
-        })?;
+    await_click_point_owned(front, whole(path.at(0.0)))?;
+    if let Some(to) = drop_point(front.hwnd.0 as u64, path, &drag.button) {
+        let (decision, _) = probe_click_point(front, to);
+        click_hit_result(front, to, decision)?;
+    }
     drag_along(path, drag)
+}
+
+/// [`refuse_outside`] for the ends of a drag.
+pub(crate) fn refuse_drag_outside(hwnd: u64, path: &DragPath, button: &str) -> Result<(), Refusal> {
+    refuse_outside(hwnd, &[whole(path.at(0.0))])?;
+    let to = drop_point(hwnd, path, button);
+    to.map_or(Ok(()), |to| refuse_outside(hwnd, &[to]))
+}
+
+/// Where the drag drops something, which the window has to take. `None` when
+/// the drag moves or resizes the window itself.
+fn drop_point(hwnd: u64, path: &DragPath, button: &str) -> Option<(i32, i32)> {
+    let (x, y) = whole(path.at(0.0));
+    let moves = moves_window(button, || non_client_move_resize_hit(hwnd, x, y));
+    (!moves).then(|| whole(path.at(1.0)))
+}
+
+/// Only the left button moves or resizes a window by its frame.
+fn moves_window(button: &str, frame_hit: impl FnOnce() -> Option<&'static str>) -> bool {
+    button == "left" && frame_hit().is_some()
 }
 
 /// A drag of whatever is visible at the start point.
@@ -1315,6 +1367,18 @@ pub(crate) fn wheel(at: (i32, i32), ticks: i32, horizontal: bool) -> Result<()> 
     pointer.give_back(at, Duration::from_millis(20));
     anyhow::ensure!(sent, "SendInput did not insert the wheel event");
     Ok(())
+}
+
+/// Turn the wheel in the window that is in front. Another window at the point
+/// would take it, so that refuses it.
+pub(crate) fn wheel_in(
+    front: &Fronted,
+    at: (i32, i32),
+    ticks: i32,
+    horizontal: bool,
+) -> Result<()> {
+    await_click_point_owned(front, at)?;
+    wheel(at, ticks, horizontal)
 }
 
 /// Return the current foreground window for desktop-scope keyboard and drag
@@ -1569,6 +1633,21 @@ mod pointer_move_tests {
             );
             assert_eq!(result, Err("cancelled"));
             assert_eq!(reads, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod drag_end_tests {
+    use super::moves_window;
+
+    #[test]
+    fn only_a_left_drag_of_the_frame_may_end_outside_the_window() {
+        let caption = || Some("caption / title bar");
+        assert!(moves_window("left", caption));
+        assert!(!moves_window("left", || None));
+        for button in ["right", "middle"] {
+            assert!(!moves_window(button, caption), "{button}");
         }
     }
 }

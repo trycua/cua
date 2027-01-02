@@ -372,6 +372,10 @@ impl<const OS: char> Os for Fake<OS> {
         self.send_click(input).await
     }
     async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        let refuse = &self.0.acts.refuse_aim_once;
+        if refuse.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err(Refusal::failed("the point is outside the window"));
+        }
         let receiver = input.window_id.unwrap();
         let at = if input.call.capture_id.is_some() {
             input.admit_pixels(self, false, &[]).await?.point()

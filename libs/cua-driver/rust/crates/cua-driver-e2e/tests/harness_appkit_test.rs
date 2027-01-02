@@ -3074,6 +3074,109 @@ fn harness_appkit_double_click_px_background() {
     );
 }
 
+/// Foreground input aimed at the window with a point beside it is refused
+/// before the window comes forward or the pointer moves, and the app under that
+/// point sees none of it.
+#[test]
+#[ignore]
+fn harness_appkit_foreground_refuses_points_outside_the_window() {
+    use serde_json::json;
+    let mut case = native_foreground_case(
+        "appkit",
+        "point_outside_window",
+        Targeting::Px,
+        DriverRoute::MacosCgEventHid,
+    );
+    case.oracles.push(OracleKind::NoLeakedInput);
+    run_case(case, |pid, wid, driver| {
+        let directory = tempfile::tempdir().expect("create bystander journal directory");
+        let journal = directory.path().join("pointer.jsonl");
+        std::fs::write(&journal, "").expect("initialize bystander journal");
+        let bystander = Harness::launch_with_oracles(None, Some(&journal));
+        let (beside, _) = driver
+            .find_window(bystander.pid as i64, "CuaTestHarness AppKit")
+            .expect("find the bystander window");
+        // The bystander shows to the right of the target.
+        let (_, _, width, height) = pixels::window_bounds(&snapshot_elements(driver, pid, wid));
+        for (pid, wid, x) in [(bystander.pid, beside, 180.0), (pid, wid, 20.0)] {
+            let moved = driver.call(
+                "set_window_frame",
+                json!({
+                    "pid": pid, "window_id": wid,
+                    "x": x, "y": 40.0, "width": width, "height": height
+                }),
+            );
+            assert!(!moved.is_error(), "set_window_frame: {}", moved.text());
+        }
+        let pre = snapshot_elements(driver, pid, wid);
+        let size = |axis: &str| pre.structured()[axis].as_f64().expect("screenshot size");
+        let y = size("screenshot_height") / 2.0;
+        let inside = size("screenshot_width") / 2.0;
+        let outside = (width + 60.0) * size("screenshot_width") / width;
+
+        let observer = NativeObserver::new();
+        let target = TargetWindow {
+            pid,
+            native_id: wid,
+        };
+        let before = observer.snapshot(target).expect("observe the desktop");
+        for (tool, mut args) in [
+            ("click", json!({"x": outside, "y": y})),
+            ("click", json!({"x": outside, "y": y, "count": 2})),
+            ("click", json!({"x": outside, "y": y, "button": "right"})),
+            (
+                "scroll",
+                json!({"x": outside, "y": y, "direction": "down", "amount": 2}),
+            ),
+            (
+                "drag",
+                json!({"from_x": outside, "from_y": y, "to_x": inside, "to_y": y}),
+            ),
+            (
+                "drag",
+                json!({"from_x": inside, "from_y": y, "to_x": outside, "to_y": y}),
+            ),
+        ] {
+            args["pid"] = json!(pid);
+            args["window_id"] = json!(wid);
+            args["delivery_mode"] = json!("foreground");
+            let refused = driver.call(tool, args.clone());
+            assert!(
+                refused.is_error(),
+                "{tool} {args} was sent: {}",
+                refused.raw
+            );
+            let said = refused.structured();
+            assert_eq!(said["code"], "invalid_arguments", "{tool} {args}: {said}");
+            assert_eq!(said["reason"], "point_outside_window", "{tool}: {said}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let after = observer.snapshot(target).expect("observe the desktop");
+        assert_eq!(after.foreground, before.foreground, "the front app changed");
+        assert_eq!(after.cursor_pos, before.cursor_pos, "the pointer moved");
+        let leaked: Vec<String> = std::fs::read_to_string(&journal)
+            .expect("read bystander journal")
+            .lines()
+            .filter(|line| !line.contains("\"ready\"") && !line.contains("\"moved\""))
+            .map(str::to_owned)
+            .collect();
+        assert!(leaked.is_empty(), "the bystander got input: {leaked:?}");
+
+        // The same window still takes a click at a point of its own.
+        let (x, y, w, h) = element_pixel_frame(&pre, "btn-increment");
+        let clicked = driver.call(
+            "click",
+            json!({
+                "pid": pid, "window_id": wid, "x": x + w / 2.0, "y": y + h / 2.0,
+                "delivery_mode": "foreground"
+            }),
+        );
+        assert!(!clicked.is_error(), "click inside: {}", clicked.raw);
+        pointer::wait(driver, pid, wid, |tree| tree.contains("counter=1"));
+        Observation::delivered_with_fixture_state(vec![OracleKind::NoLeakedInput])
+    });
+}
+
 fn drag_slider(delivery: Delivery) {
     run_input_pair(
         "slider_drag",

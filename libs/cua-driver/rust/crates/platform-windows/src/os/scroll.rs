@@ -62,6 +62,11 @@ impl Native {
         if let Attempt::Done(sent) = self.control_scroll(&mut act).await? {
             return Ok(sent);
         }
+        // Only a foreground wheel has a point here.
+        if let Some(at) = act.aim.at {
+            let hwnd = act.aim.target.hwnd;
+            blocking(move || mouse::refuse_outside(hwnd, &[at])).await??;
+        }
         act.deliver(self, Self::scroll_front, Self::bg_scroll, Self::fg_scroll)
             .await
     }
@@ -183,7 +188,7 @@ impl Native {
     /// A wheel at the point, or at the window's center. It is routed to the
     /// window under the pointer as queue-origin input, which Chromium and GTK
     /// accept.
-    fn fg_scroll(&self, _front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_scroll(&self, front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let target = &act.aim.target;
         let center = || window_center(target.pid, target.hwnd);
         let at = act.aim.at.or_else(center).ok_or_else(|| {
@@ -191,7 +196,7 @@ impl Native {
             target.refusal(RefusalCode::ForegroundUnavailable, detail)
         })?;
         let (ticks, horizontal) = detents(&act.input.action, PAGE);
-        mouse::wheel(at, ticks, horizontal)?;
+        mouse::wheel_in(front, at, ticks, horizontal)?;
         let sent = in_front();
         Ok(sent.at(at.0.into(), at.1.into()))
     }

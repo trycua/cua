@@ -822,6 +822,13 @@ target afterward, matching Windows `SendInput` and X11 XTest foreground
 clicks, and the prior frontmost app is restored. The result reports
 `route: "global_input"` and says the pointer moved.
 
+Foreground `click`, `scroll` and `drag` with a `window_id` refuse a point
+outside that window with `invalid_arguments` and the reason
+`point_outside_window`, before anything comes forward. A point on the window's
+own menu, popup, sheet or child window counts as inside. For a drag this covers
+both the start and the end: to drop on another window, use a desktop target,
+and to move a window, use `set_window_frame`.
+
 Modified clicks are the deliberate exception: pass
 `delivery_mode:"foreground"` and a concrete `window_id`. macOS applications
 can discard PID-routed modifier state after initially publishing a transient

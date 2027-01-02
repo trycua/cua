@@ -1673,7 +1673,7 @@
       "type": "object"
      },
      "display_id": {
-      "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. Use the same display_id on desktop actions.",
+      "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. On Windows, \"all\" captures every monitor as\none image. Use the same display_id on desktop actions.",
       "minLength": 1,
       "type": "string"
      },

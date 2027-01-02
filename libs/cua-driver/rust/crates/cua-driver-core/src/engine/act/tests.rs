@@ -1866,6 +1866,67 @@ async fn composite_and_named_output_land_at_the_same_global_point() {
 }
 
 #[tokio::test]
+async fn all_displays_are_one_image_whose_points_land_on_the_monitor_beneath() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let target = json!({"kind":"desktop","display_id":"all"});
+    for (tool, args) in [
+        ("get_desktop_state", json!({"display_id":"all"})),
+        ("click", json!({"target":target,"x":5,"y":1})),
+    ] {
+        let refused = call(&session, tool, args).await;
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let facts = refused.structured_content.unwrap();
+        assert_eq!(facts["reason"], "display_not_found", "{facts}");
+    }
+    let report = |change: fn(&mut crate::os::Monitors)| {
+        change(desk.0.displays.lock().unwrap().monitors.as_mut().unwrap())
+    };
+    report(|monitors| monitors.all_displays = true);
+
+    let all = json!({"display_id":"all"});
+    let img = desktop_image(&session, all.clone()).await;
+    assert_eq!(img["display"], "all");
+    assert_eq!(img["frame_origin"], json!({"x":-8,"y":-4}));
+    assert_eq!(
+        (&img["screen_width"], &img["screen_height"]),
+        (&json!(16), &json!(8))
+    );
+    assert_eq!(img["screenshot_width"], 8);
+    // One point on each monitor, read off the half-size image.
+    for (x, y, expected) in [(1, 3, (-6., 2.)), (5, 1, (2., -2.)), (5, 2, (2., 0.))] {
+        let mut args = json!({"target":target,"x":x,"y":y});
+        for explicit in [false, true] {
+            if explicit {
+                let img = desktop_image(&session, all.clone()).await;
+                args["capture_id"] = img["capture_id"].clone();
+            }
+            let r = call(&session, "click", args.clone()).await;
+            assert_ne!(r.is_error, Some(true), "{r:?}");
+            assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some(expected));
+        }
+    }
+
+    let read = |kind| json!({"metadata_only":kind,"display_id":"all"});
+    let pointer = desktop_image(&session, read("pointer")).await;
+    assert_eq!(pointer, json!({"x":18,"y":6}));
+    let listed = desktop_image(&session, read("display")).await;
+    assert_eq!(
+        (&listed["width"], &listed["height"]),
+        (&json!(16), &json!(8))
+    );
+    let monitors = listed["monitors"].as_array().unwrap();
+    assert_eq!(monitors.len(), 4);
+    let main = &monitors[0];
+    assert_eq!((&main["frame_x"], &main["frame_y"]), (&json!(8), &json!(4)));
+
+    desktop_image(&session, all).await;
+    report(|monitors| monitors.outputs[1].powered = false);
+    let moved = call(&session, "click", json!({"target":target,"x":5,"y":1})).await;
+    assert_eq!(moved.is_error, Some(true), "{moved:?}");
+}
+
+#[tokio::test]
 async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
     let (desk, driver) = monitor_desktop();
     let session = driver.session(Default::default());

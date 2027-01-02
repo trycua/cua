@@ -293,6 +293,8 @@ pub struct Monitors {
     /// The desktop frame's top-left corner in window coordinates. An output
     /// can lie left of or above (0, 0).
     pub origin: (i32, i32),
+    /// `display_id="all"` selects every powered output as one frame.
+    pub all_displays: bool,
     /// Every connected output, powered or not.
     pub outputs: Vec<Monitor>,
 }
@@ -352,6 +354,7 @@ impl Display {
             scale: main.scale,
             monitors: Some(Monitors {
                 origin: (0, 0),
+                all_displays: false,
                 outputs,
             }),
         })
@@ -374,6 +377,9 @@ impl Display {
                 scale: self.scale,
             });
         };
+        if id == "all" {
+            return self.all_displays();
+        }
         let monitor = self
             .monitors
             .as_ref()
@@ -400,6 +406,39 @@ impl Display {
             origin,
             screen,
             scale: monitor.scale,
+        })
+    }
+
+    /// The smallest rectangle around every powered output. Outputs of unequal
+    /// size leave parts of it that no monitor shows.
+    fn all_displays(&self) -> Result<DisplayFrame, Refusal> {
+        let unavailable = || Refusal::display_unavailable("all");
+        let monitors = self
+            .monitors
+            .as_ref()
+            .filter(|m| m.all_displays)
+            .ok_or_else(unavailable)?;
+        let origin = (i64::from(monitors.origin.0), i64::from(monitors.origin.1));
+        let (left, top, right, bottom) = monitors
+            .outputs
+            .iter()
+            .filter(|m| m.powered)
+            .filter_map(|m| {
+                let ((x, y), (w, h)) = m.frame_origin.zip(m.size)?;
+                let (x, y) = (origin.0 + i64::from(x), origin.1 + i64::from(y));
+                Some((x, y, x + i64::from(w), y + i64::from(h)))
+            })
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+            .ok_or_else(unavailable)?;
+        let side = |n: i64| u32::try_from(n).ok().filter(|&n| n != 0);
+        let corner = i32::try_from(left).ok().zip(i32::try_from(top).ok());
+        let (origin, screen) = corner
+            .zip(side(right - left).zip(side(bottom - top)))
+            .ok_or_else(unavailable)?;
+        Ok(DisplayFrame {
+            origin,
+            screen,
+            scale: self.scale,
         })
     }
 }

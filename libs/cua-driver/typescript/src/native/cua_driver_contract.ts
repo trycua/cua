@@ -2556,7 +2556,8 @@ export type GetDesktopStateInput = {
     displayOnly?: boolean,
     /**
      * Monitor name from metadata_only="display". Omit or use "primary"
-     * for the default desktop. Use the same display_id on desktop actions.
+     * for the default desktop. On Windows, "all" captures every monitor as
+     * one image. Use the same display_id on desktop actions.
      */
     displayId?: string
 }

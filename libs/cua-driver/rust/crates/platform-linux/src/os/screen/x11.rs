@@ -27,6 +27,7 @@ pub(super) fn display(with_outputs: bool) -> anyhow::Result<Display> {
         .filter(|outputs| !outputs.is_empty())
         .map(|outputs| Monitors {
             origin: (0, 0),
+            all_displays: false,
             outputs,
         });
     Ok(Display {

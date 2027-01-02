@@ -554,6 +554,7 @@ mod tests {
         shown.width = 3840;
         shown.monitors = Some(Monitors {
             origin: (-1920, 0),
+            all_displays: false,
             outputs: vec![monitor("DP-1", Some((1920, 0))), monitor("DP-2", None)],
         });
         let (text, facts) = wire(display(shown));
@@ -584,6 +585,7 @@ mod tests {
                 scale: 2.0,
                 monitors: Some(Monitors {
                     origin: (0, 0),
+                    all_displays: false,
                     outputs: vec![
                         monitor("display-1", (1728, 1117), 2.0, (0, 0)),
                         monitor("display-7", (1000, 1000), 1.0, at),

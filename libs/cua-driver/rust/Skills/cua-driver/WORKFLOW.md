@@ -124,7 +124,7 @@ cua-driver get_desktop_state '{"session":"run-1","screenshot_out_file":"/absolut
 # Read after.png and verify the intended outcome.
 ```
 
-Omit `display_id` or use `"primary"` for the default desktop. To select a single monitor, run `cua-driver get_desktop_state '{"metadata_only":"display"}'` and choose a powered entry in `monitors`. Pass its exact `display_id` at the top level of each screenshot request and inside the action's `target`. Use the image's own pixels, even when the display has a negative origin or a different scale.
+Omit `display_id` or use `"primary"` for the default desktop. To select a single monitor, run `cua-driver get_desktop_state '{"metadata_only":"display"}'` and choose a powered entry in `monitors`. Pass its exact `display_id` at the top level of each screenshot request and inside the action's `target`. Use the image's own pixels, even when the display has a negative origin or a different scale. On Windows, `"all"` selects every monitor as one image.
 
 Each session keeps a separate current screenshot for each display ID. A `capture_id` must match the selected display. After a display moves or disconnects, refresh the monitor list and capture again. The next action can target a window as usual.
 

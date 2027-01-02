@@ -404,7 +404,8 @@ pub struct GetDesktopStateInput {
     #[uniffi(default = None)]
     pub display_only: Option<bool>,
     /// Monitor name from metadata_only="display". Omit or use "primary"
-    /// for the default desktop. Use the same display_id on desktop actions.
+    /// for the default desktop. On Windows, "all" captures every monitor as
+    /// one image. Use the same display_id on desktop actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "nonempty_string_schema")]
     #[uniffi(default = None)]

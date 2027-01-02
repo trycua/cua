@@ -35,7 +35,12 @@ fn report(monitors: Vec<dpi::Monitor>) -> Result<Display, Refusal> {
             }
         })
         .collect();
-    Display::from_primary("pixels", outputs)
+    let mut display = Display::from_primary("pixels", outputs)?;
+    // The desktop DC spans the virtual screen, so one copy can hold them all.
+    if let Some(monitors) = &mut display.monitors {
+        monitors.all_displays = true;
+    }
+    Ok(display)
 }
 
 pub(crate) fn display() -> Result<Display, Refusal> {
@@ -232,4 +237,9 @@ fn monitor_names_select_physical_rectangles_independently_of_dpi_and_order() {
         ((-1920, -480), (1920, 1080), 1.)
     );
     assert!(display.frame(Some("disconnected")).is_err());
+    let all = display.frame(Some("all")).unwrap();
+    assert_eq!(
+        (all.origin, all.screen, all.scale),
+        ((-1920, -480), (5760, 2640), 2.)
+    );
 }

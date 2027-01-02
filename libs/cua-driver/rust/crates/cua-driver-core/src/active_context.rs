@@ -312,6 +312,7 @@ mod tests {
             scale: 1.,
             monitors: Some(Monitors {
                 origin: (-1000, -300),
+                all_displays: false,
                 outputs: vec![monitor("left", 0, 2.), monitor("right", 1000, 1.)],
             }),
         };

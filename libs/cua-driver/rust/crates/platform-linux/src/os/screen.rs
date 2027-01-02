@@ -20,6 +20,7 @@ pub(crate) fn display() -> Result<Display, Refusal> {
             scale: frame.scale,
             monitors: Some(Monitors {
                 origin: (frame.x, frame.y),
+                all_displays: false,
                 outputs,
             }),
         });

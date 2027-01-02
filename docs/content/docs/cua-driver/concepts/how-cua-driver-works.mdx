@@ -50,6 +50,11 @@ choose a powered entry from `monitors`. For example, if the driver reports
 top left of that screenshot. The driver applies the monitor's position and
 scale, including for displays above or to the left of the main display.
 
+On Windows, `display_id="all"` captures every monitor as one image, and actions
+with the same `display_id` land on the monitor under the point. Monitors of
+unequal size leave areas of that image that no monitor shows. macOS and Linux
+refuse `"all"` with `display_not_found`.
+
 Each session remembers the latest actionable image for each display ID.
 If you supply a `capture_id`, use the same display ID as the capture.
 

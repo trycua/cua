@@ -437,3 +437,22 @@ def test_full_screen_boxes_belong_to_the_image_shown():
     done = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == [["Save"], [], [], [], ["Open"]]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_full_screen_navigation_skips_rows_without_images():
+    screenshots = [[], ["first"], [], [], ["last"], []]
+    rows = json.dumps([{"meta": {}, "data": {}, "images": images} for images in screenshots])
+    steps = """
+    listeners.click.forEach((call) => call({ target: images()[0] }));
+    const shown = [image.src];
+    for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp', 'ArrowUp']) {
+      press(key);
+      shown.push(image.src);
+    }
+    console.log(JSON.stringify(shown));
+    """
+    source = f"const ROWS = {rows};\n{PAGE}\n{(WWW / 'trace_viewer.js').read_text()}\n{steps}"
+    done = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == ["first", "last", "last", "first", "first"]

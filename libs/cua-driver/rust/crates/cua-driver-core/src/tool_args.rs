@@ -93,9 +93,9 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
 
 /// Resolve `click`'s `count` / `click_count` alias from an argument object,
 /// refusing conflicting non-null values.
-pub(crate) fn resolve_click_count_value<'a>(
-    object: &'a serde_json::Map<String, Value>,
-) -> Result<Option<&'a Value>, &'static str> {
+pub(crate) fn resolve_click_count_value(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Option<&Value>, &'static str> {
     let count = object.get("count").filter(|v| !v.is_null());
     let alias = object.get("click_count").filter(|v| !v.is_null());
     match (count, alias) {
